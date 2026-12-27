@@ -182,12 +182,24 @@ Preliminary single-seed, target-budget (`150k` tokens/arm) ablation using `SmolS
 
 ## Upstream Benchmarks
 
-Instead of hardcoding toy puzzles, `scripts/upstream_battery.py` fetches pinned examples straight from upstream OpenEvolve (`function_minimization`, `circle_packing`, `algotune/*`, `alphaevolve_math_problems/*`, `rust_adaptive_sort`) and upstream Legion (`smallmath`, `s3-maze`, `aops-math`, `programbench`):
+Instead of hardcoding toy puzzles, `scripts/upstream_battery.py` fetches and verifies pinned examples straight from upstream OpenEvolve (`12` tasks across optimization, geometry, combinatorics, DSP, linear algebra, and Rust — including `function_minimization`, `circle_packing`, `k_module_problem`, `alphaevolve_math_problems/*`, `signal_processing`, `algotune/lu_factorization`, and `rust_adaptive_sort`) and upstream Legion (`7` experiments: `smallmath`, `s3-maze`, `s3-aggregation`, `escape-room`, `programbench`, `aops-math`, `mini-swarm`):
 
 ```bash
-python scripts/upstream_battery.py list
-python scripts/upstream_battery.py fetch openevolve function_minimization
-python scripts/upstream_battery.py fetch legion smallmath
+python scripts/upstream_battery.py list --pure-numpy
+python scripts/upstream_battery.py fetch openevolve all --pure-numpy
+python scripts/upstream_battery.py fetch legion all
+python scripts/upstream_battery.py verify --dest .cache/upstream --sandbox docker
+```
+
+Run reproducible, resumable multi-task comparisons across any subset of tasks and arms with `scripts/run_battery.py` (parity-gated, normalized `num_islands`, shared token cap, JSON manifest + Markdown report):
+
+```bash
+uv run python scripts/run_battery.py \
+  --tasks k_module_problem,alphaevolve_math_problems/heilbronn_triangle \
+  --arms vllm-small:vllm:smolswarm-9b \
+  --arms swarm-synth:swarm:smolswarm-9b:qwen4-35b-a3b \
+  --base-url http://localhost:8000/v1 \
+  --sandbox docker --max-token-budget 100000 --out-dir runs/battery
 ```
 
 ## Credits
