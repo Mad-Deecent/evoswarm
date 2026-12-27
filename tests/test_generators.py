@@ -442,3 +442,37 @@ async def test_swarm_substrate_live_board_gated_by_advertise_host() -> None:
     await s_on.generate("improve sol.py")
     assert all("board.py read --unread" not in c for c in cmds_off)
     assert any("board.py read --unread" in c for c in cmds_on)
+
+
+@pytest.mark.asyncio
+async def test_vllm_openai_llm_fails_fast_on_budget_429() -> None:
+    from evoswarm.generators.vllm_openai import BudgetExceededError
+
+    with respx.mock(assert_all_called=True) as router:
+        route = router.post("http://router.local/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                429,
+                json={"error": {"message": "evoswarm token budget exceeded", "type": "budget_exceeded"}},
+            )
+        )
+        llm = VLLMOpenAILLM(
+            model="test-model", api_base="http://router.local/v1", retries=3, retry_delay=1.0
+        )
+        with pytest.raises(BudgetExceededError):
+            await llm.generate("hi")
+        assert len(route.calls) == 1
+
+
+def test_build_agent_task_prompt_requires_live_board_post() -> None:
+    from evoswarm.generators.pi_agent import build_agent_task_prompt
+
+    p = build_agent_task_prompt(
+        role_instruction="Role: EXPLORER.",
+        program_path="sol.py",
+        oe_context="ctx",
+        max_turns=8,
+        verify_cmd="python3 .evoswarm/run_eval.py sol.py",
+        has_live_board=True,
+    )
+    assert "REQUIRED after your first verification" in p
+    assert "board.py post" in p

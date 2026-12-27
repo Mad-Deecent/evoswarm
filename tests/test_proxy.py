@@ -93,7 +93,12 @@ def test_docs_svg_assets_are_valid_and_script_free() -> None:
     import xml.etree.ElementTree as ET
 
     assets_dir = Path(__file__).resolve().parents[1] / "docs" / "assets"
-    for name in ("architecture.svg", "swarm-selection.svg", "ablation-results.svg"):
+    for name in (
+        "architecture.svg",
+        "swarm-selection.svg",
+        "ablation-results.svg",
+        "causal-matrix.svg",
+    ):
         path = assets_dir / name
         assert path.exists(), f"missing {path}"
         raw = path.read_text(encoding="utf-8")

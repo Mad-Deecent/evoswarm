@@ -187,7 +187,7 @@ def _make_factory(
             synthesizer_model=synthesizer_model,
             swarm_agents=swarm_agents,
             max_tokens=max_tokens,
-            max_turns=min(pi_max_turns, 6),
+            max_turns=min(pi_max_turns, 8),
             slot_timeout_s=pi_slot_timeout,
             enable_thinking=enable_thinking,
             board=board,

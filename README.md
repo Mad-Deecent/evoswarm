@@ -151,10 +151,12 @@ Preliminary single-seed, target-budget (`150k` tokens/arm) ablation using `SmolS
 
 ![5-Arm Circle Packing Ablation Results](docs/assets/ablation-results.svg)
 
+![Causal Isolation Matrix](docs/assets/causal-matrix.svg)
+
 - **Collective intelligence is not automatically better than independent sampling.** On `circle_packing`, `Best-of-3` (`0.7086` at `160k` tokens) beat same-model `swarm` (`0.5719` at `481k` tokens) and narrowly edged out `swarm + stronger synthesizer` (`0.7042` at `179k` tokens) — though `swarm + stronger synth` finished **2.5× faster** (`5.4 min` vs `13.5 min`) and reached `0.7042` on iteration 1 (`94k` tokens).
-- **Stronger synthesis beats same-model synthesis.** Swapping in `Qwen4-35B-A3B` strictly for synthesis jumped `circle_packing` from `0.5719` to **`0.7042` (+23.1%)** — turning weak iter-1 specialists (`0.14` / `0.39` / `0.00`) into **`+81.5%`** over the best individual.
-- **Competitive verification (`--select-best`) matters.** Across 11 real swarm iterations, synthesis beat the best individual **`7/11` (`63.6%`)** times; `--select-best` caught and saved the other **`4/11`** iterations where merging regressed. All 4 swarm runs stored **`0` zero-score DB entries** with **`0` fallbacks**.
-- **What's not yet proven:** These are single-seed target-budget runs (island prefetching drained extra iterations past `150k` on `pi` and same-model `swarm`). Because the remote sandbox runs did not expose a live mid-turn `msgboard` endpoint, those swarm arms measured **post-slot synthesis of independent specialists** rather than live mid-turn peer-to-peer collaboration (now enabled via `--board-advertise-host`). The strong-model-alone control and live-board vs no-board ablation are next.
+- **Stronger synthesis beats same-model synthesis — but model strength alone beat both.** Swapping in `Qwen4-35B-A3B` strictly for synthesis jumped `circle_packing` from `0.5719` to **`0.7042` (+23.1%)**. However, in the follow-up **Causal Isolation Matrix** (`num_islands=1`, strict prompt-aware budget clamping holding Arms F/G at `149,871` & `149,466 / 150k`), single-shot **`Qwen4-35B-A3B` (Arm F)** won both raw score (**`0.9271`**, `92.7%` of AlphaEvolve's `2.635`) and efficiency (**`+0.3705 Δ/100k`**, `3.18×` higher than `SmolSwarm-9B` single-shot).
+- **Competitive verification (`--select-best`) matters.** Across 11 real swarm iterations, synthesis beat the best individual **`7/11` (`63.6%`)** times (`4/4` with `Qwen4` in H1/H2); `--select-best` caught and saved the other **`4/11`** iterations where merging regressed. All swarm runs stored **`0` zero-score DB entries** with **`0` fallbacks** in **1.5–1.9× less wall time** (`261–321s` vs `485–501s`).
+- **Live Msgboard audit (`0/6` mid-turn posts):** On H2, all 6/6 sandboxed specialists connected to the live `msgboard` server, yet `0/6` called `board.py post` within 6 turns — so the spread between H1 (`0.5992`), earlier `cp_e` (`0.7042`), and H2 (`0.9168`) reflects 2-iteration synthesis variance, not live peer collaboration. Prompts now require a turn-2/3 `board.py post` (`max_turns=8`) ahead of a 3-seed H1 vs H2 A/B test.
 
 ## Upstream Benchmarks
 

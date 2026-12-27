@@ -303,13 +303,20 @@ def build_agent_task_prompt(
         if verify_cmd
         else "3. Test your edits with the appropriate compiler/runtime command.\n"
     )
-    board_line = (
-        "5. Collaborate with teammates on the shared board using:\n"
+    board_and_note_block = (
+        "4. REQUIRED after your first verification (turn 2-3): share your score/finding "
+        "and read teammates' notes BEFORE your next edit:\n"
+        '   - `python3 .evoswarm/board.py post "<role>: score=<val> <concise finding or dead end>"`\n'
         "   - `python3 .evoswarm/board.py read --unread`\n"
-        '   - `python3 .evoswarm/board.py post "<concise finding or dead end>"`\n'
-        "   - `python3 .evoswarm/board.py wait --timeout 15`\n"
+        "5. After every verified improvement, write a short note to `note.txt`:\n"
+        "HYPOTHESIS: <one concise sentence (<=25 words)>\n"
+        "CHANGE: <one concise sentence (<=25 words)>\n"
         if has_live_board
-        else ""
+        else (
+            "4. After every verified improvement, write a short note to `note.txt`:\n"
+            "HYPOTHESIS: <one concise sentence (<=25 words)>\n"
+            "CHANGE: <one concise sentence (<=25 words)>\n"
+        )
     )
     digest_section = (
         f"\n## Shared Msgboard — Recent Notes\n{board_digest.strip()}\n"
@@ -324,10 +331,7 @@ def build_agent_task_prompt(
         f"2. Edit `{program_path}` to make a concrete improvement and verify by turn 2 — "
         "do NOT spend all turns exploring without editing.\n"
         f"{verify_line}"
-        "4. After every verified improvement, write a short note to `note.txt`:\n"
-        "HYPOTHESIS: <one concise sentence (<=25 words)>\n"
-        "CHANGE: <one concise sentence (<=25 words)>\n"
-        f"{board_line}"
+        f"{board_and_note_block}"
         f"{digest_section}\n"
         f"Context:\n{oe_context[:2500]}"
     )

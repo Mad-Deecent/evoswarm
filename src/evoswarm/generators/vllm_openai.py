@@ -14,6 +14,10 @@ from evoswarm.board import BoardEndpoint
 logger = logging.getLogger(__name__)
 
 
+class BudgetExceededError(RuntimeError):
+    """Raised when `HostLLMProxy` rejects a request with HTTP 429 `budget_exceeded`."""
+
+
 class VLLMOpenAILLM(LLMInterface):
     """Lightweight OpenEvolve `LLMInterface` for OpenAI-compatible & vLLM servers."""
 
@@ -89,6 +93,8 @@ class VLLMOpenAILLM(LLMInterface):
                         headers=headers,
                         json=payload,
                     )
+                    if resp.status_code == 429 and "budget_exceeded" in (resp.text or ""):
+                        raise BudgetExceededError("evoswarm token budget exceeded")
                     resp.raise_for_status()
                     data = resp.json()
                     usage = data.get("usage") or {}
