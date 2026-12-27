@@ -8,6 +8,7 @@ CLI with a per-agent token so agents collaborate peer-to-peer mid-run.
 from __future__ import annotations
 
 import json
+import logging
 import posixpath
 import re
 import shlex
@@ -29,10 +30,35 @@ from evoswarm.sandboxes import (
     write_file_command,
 )
 
-_EVAL_SHIM_SCRIPT = """#!/usr/bin/env python3
-import importlib.util, json, sys
+logger = logging.getLogger(__name__)
 
-eval_path, prog_path = sys.argv[1], sys.argv[2]
+_EVAL_SHIM_SCRIPT = """#!/usr/bin/env python3
+import importlib.util, json, sys, types
+
+if "openevolve" not in sys.modules:
+    try:
+        import openevolve.evaluation_result  # noqa: F401
+    except ImportError:
+        oe_mod = types.ModuleType("openevolve")
+        er_mod = types.ModuleType("openevolve.evaluation_result")
+
+        class _EvaluationResult:
+            def __init__(self, metrics, artifacts=None):
+                self.metrics = dict(metrics)
+                self.artifacts = dict(artifacts or {})
+
+        er_mod.EvaluationResult = _EvaluationResult
+        oe_mod.evaluation_result = er_mod
+        sys.modules["openevolve"] = oe_mod
+        sys.modules["openevolve.evaluation_result"] = er_mod
+
+if len(sys.argv) == 2:
+    eval_path, prog_path = ".evoswarm/evaluator.py", sys.argv[1]
+elif len(sys.argv) >= 3:
+    eval_path, prog_path = sys.argv[1], sys.argv[2]
+else:
+    raise SystemExit("usage: run_eval.py [evaluator.py] <program>")
+
 spec = importlib.util.spec_from_file_location("evoswarm_user_eval", eval_path)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -503,6 +529,8 @@ class PiAgentLLM(LLMInterface):
         self.sandbox_factory = sandbox_factory
         self._fallback_llm = fallback_llm
         self.last_usage: dict[str, int] | None = None
+        self.last_used_fallback: bool = False
+        self.fallback_calls: int = 0
 
     async def generate(self, prompt: str, **kwargs: Any) -> str:
         sys_msg = str(kwargs.pop("system_message", "") or "")
@@ -562,6 +590,7 @@ class PiAgentLLM(LLMInterface):
         lang = language_for_filename(self.program_filename)
         p_tok, c_tok = res.prompt_tokens, res.completion_tokens
         if res.code.strip() != start_code.strip():
+            self.last_used_fallback = False
             if self.board is not None and res.note and not has_live_board:
                 self.board.post_finding("pi", res.note)
             self.last_usage = {
@@ -581,6 +610,16 @@ class PiAgentLLM(LLMInterface):
                 enable_thinking=self.enable_thinking,
             )
         if fallback is not None:
+            self.last_used_fallback = True
+            self.fallback_calls += 1
+            logger.warning(
+                "PiAgentLLM session %s exited without edits (turns=%d, stop=%s); "
+                "falling back to single-shot LLM (fallback_calls=%d)",
+                session_id,
+                res.turns,
+                res.stop_reason,
+                self.fallback_calls,
+            )
             fb_msgs = [dict(m) for m in messages]
             hint = (
                 f"\n\nNOTE: A sandboxed agent inspected `{self.program_filename}` without "

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import pickle
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -203,6 +204,8 @@ async def test_pi_fallback_and_swarm_peer_board_injection() -> None:
     out = await pi_llm.generate("improve solve.rs")
     assert "42" in out
     assert len(fb.calls) == 1
+    assert pi_llm.last_used_fallback is True
+    assert pi_llm.fallback_calls == 1
     assert pi_llm.last_usage == {"prompt_tokens": 140, "completion_tokens": 40, "total_tokens": 180}
 
     # Swarm runs 3 default specialists (refiner, explorer, critic) with board CLI injected.
@@ -328,3 +331,43 @@ async def test_substrate_pi_always_routes_to_actor_router_host() -> None:
     setup_cmd = sb.commands[0]
     assert "http://router.internal/v1" in setup_cmd
     assert "127.0.0.1:12345" not in setup_cmd
+
+
+def test_eval_shim_accepts_one_or_two_args_and_stubs_openevolve(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from evoswarm.generators.pi_agent import _EVAL_SHIM_SCRIPT
+
+    ev_dir = tmp_path / ".evoswarm"
+    ev_dir.mkdir()
+    shim = ev_dir / "run_eval.py"
+    shim.write_text(_EVAL_SHIM_SCRIPT, encoding="utf-8")
+    (ev_dir / "evaluator.py").write_text(
+        "from openevolve.evaluation_result import EvaluationResult\n"
+        "def evaluate(p):\n"
+        "    return EvaluationResult(metrics={'combined_score': 3.5})\n",
+        encoding="utf-8",
+    )
+    prog = tmp_path / "sol.py"
+    prog.write_text("x = 1\n", encoding="utf-8")
+
+    # Test 1-arg invocation (defaulting evaluator to .evoswarm/evaluator.py) in isolated mode.
+    r1 = subprocess.run(
+        [sys.executable, "-I", "-B", str(shim), str(prog)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(r1.stdout)["metrics"]["combined_score"] == 3.5
+
+    # Test explicit 2-arg invocation.
+    r2 = subprocess.run(
+        [sys.executable, "-I", "-B", str(shim), str(ev_dir / "evaluator.py"), str(prog)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(r2.stdout)["metrics"]["combined_score"] == 3.5

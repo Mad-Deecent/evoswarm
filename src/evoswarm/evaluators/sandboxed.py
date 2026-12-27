@@ -26,7 +26,24 @@ EvalSandboxKind = Literal["docker", "substrate"]
 DEFAULT_FAILURE_SCORE: float = -1e9
 _RESULT_PREFIX = "EVOSWARM_EVAL:"
 
-_RUNNER_SCRIPT = """import importlib.util, json, sys, traceback
+_RUNNER_SCRIPT = """import importlib.util, json, sys, traceback, types
+
+if "openevolve" not in sys.modules:
+    try:
+        import openevolve.evaluation_result  # noqa: F401
+    except ImportError:
+        oe_mod = types.ModuleType("openevolve")
+        er_mod = types.ModuleType("openevolve.evaluation_result")
+
+        class _EvaluationResult:
+            def __init__(self, metrics, artifacts=None):
+                self.metrics = dict(metrics)
+                self.artifacts = dict(artifacts or {})
+
+        er_mod.EvaluationResult = _EvaluationResult
+        oe_mod.evaluation_result = er_mod
+        sys.modules["openevolve"] = oe_mod
+        sys.modules["openevolve.evaluation_result"] = er_mod
 
 eval_path, prog_path = sys.argv[1], sys.argv[2]
 try:
