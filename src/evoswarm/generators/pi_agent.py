@@ -553,7 +553,10 @@ class PiAgentLLM(LLMInterface):
         if not effective_verify and self.evaluator_source:
             effective_verify = f"python3 .evoswarm/run_eval.py {self.program_filename}"
 
-        has_live_board = self.board is not None and self.sandbox_backend in ("local", "docker")
+        has_live_board = self.board is not None and (
+            self.sandbox_backend in ("local", "docker")
+            or bool(self.sandbox_kwargs.get("board_advertise_host"))
+        )
         prompt = build_agent_task_prompt(
             role_instruction=f"You are an autonomous coding agent evolving `{self.program_filename}`.",
             program_path=self.program_filename,

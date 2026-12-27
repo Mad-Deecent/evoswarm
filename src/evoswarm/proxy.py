@@ -71,22 +71,40 @@ class HostLLMProxy:
             return f"{base}{request_path[3:]}"
         return f"{base}{request_path}"
 
-    def _reserve_tokens(self, requested_max: int | None) -> int | None:
+    @staticmethod
+    def _estimate_prompt_tokens(parsed: dict[str, Any] | None, raw_body: bytes | None) -> int:
+        """Conservative prompt token estimate (~3 chars/token) before admitting a request."""
+        if isinstance(parsed, dict):
+            if "messages" in parsed:
+                text = json.dumps(parsed["messages"], ensure_ascii=False)
+                return max(1, len(text) // 3)
+            if "prompt" in parsed:
+                text = json.dumps(parsed["prompt"], ensure_ascii=False)
+                return max(1, len(text) // 3)
+        if raw_body:
+            return max(1, len(raw_body) // 3)
+        return 1
+
+    def _reserve_tokens(
+        self, *, est_prompt: int, requested_max: int | None
+    ) -> tuple[int, int | None] | None:
         if self.max_tokens_budget is None:
-            return 0
+            return 0, None
         with self._lock:
             remaining = self.max_tokens_budget - (self._total_tokens + self._reserved_tokens)
-            if remaining <= 0:
+            if remaining <= est_prompt:
                 self._blocked += 1
                 return None
+            avail_completion = remaining - est_prompt
             req = (
                 int(requested_max)
                 if requested_max is not None and requested_max > 0
                 else self.default_reservation
             )
-            reserved = min(req, remaining)
+            clamped_max = min(req, avail_completion)
+            reserved = est_prompt + clamped_max
             self._reserved_tokens += reserved
-            return reserved
+            return reserved, clamped_max
 
     def _release_and_record(self, reserved: int, usage: dict[str, Any] | None) -> None:
         with self._lock:
@@ -139,13 +157,16 @@ class HostLLMProxy:
             def _forward(self, method: str) -> None:
                 length = int(self.headers.get("Content-Length", "0") or 0)
                 body = self.rfile.read(length) if length > 0 else None
+                parsed: dict[str, Any] | None = None
                 requested_max: int | None = None
+                body_modified = False
                 if method == "POST" and body:
                     try:
-                        parsed = json.loads(body.decode("utf-8"))
+                        raw_parsed = json.loads(body.decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError):
-                        parsed = None
-                    if isinstance(parsed, dict):
+                        raw_parsed = None
+                    if isinstance(raw_parsed, dict):
+                        parsed = raw_parsed
                         raw_max = parsed.get("max_completion_tokens")
                         if raw_max is None:
                             raw_max = parsed.get("max_tokens")
@@ -153,12 +174,15 @@ class HostLLMProxy:
                             requested_max = int(raw_max)
                         if parsed.get("stream") is True and "stream_options" not in parsed:
                             parsed["stream_options"] = {"include_usage": True}
-                            body = json.dumps(parsed).encode("utf-8")
+                            body_modified = True
 
                 reserved = 0
                 if method == "POST":
-                    maybe_reserved = proxy._reserve_tokens(requested_max)
-                    if maybe_reserved is None:
+                    est_prompt = proxy._estimate_prompt_tokens(parsed, body)
+                    maybe_res = proxy._reserve_tokens(
+                        est_prompt=est_prompt, requested_max=requested_max
+                    )
+                    if maybe_res is None:
                         self._write_json(
                             429,
                             {
@@ -169,7 +193,16 @@ class HostLLMProxy:
                             },
                         )
                         return
-                    reserved = maybe_reserved
+                    reserved, clamped_max = maybe_res
+                    if clamped_max is not None and isinstance(parsed, dict):
+                        if "max_completion_tokens" in parsed:
+                            parsed["max_completion_tokens"] = clamped_max
+                        else:
+                            parsed["max_tokens"] = clamped_max
+                        body_modified = True
+
+                if body_modified and isinstance(parsed, dict):
+                    body = json.dumps(parsed).encode("utf-8")
 
                 headers = {
                     "Content-Type": self.headers.get("Content-Type", "application/json"),

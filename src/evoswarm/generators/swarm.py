@@ -252,7 +252,10 @@ class SwarmLLM(LLMInterface):
         effective_verify = self.verify_cmd
         if not effective_verify and self.evaluator_source:
             effective_verify = f"python3 .evoswarm/run_eval.py {self.program_filename}"
-        has_live_board = self.board is not None and self.sandbox_backend in ("local", "docker")
+        has_live_board = self.board is not None and (
+            self.sandbox_backend in ("local", "docker")
+            or bool(self.sandbox_kwargs.get("board_advertise_host"))
+        )
 
         batch_id = uuid.uuid4().hex[:8]
         picked_roles = [self.roles[i % len(self.roles)] for i in range(self.swarm_agents)]

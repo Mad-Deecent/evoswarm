@@ -234,6 +234,16 @@ def evolve_cmd(
         str, typer.Option(help="Optional command Pi runs inside sandbox to verify edits")
     ] = "",
     msgboard: Annotated[bool, typer.Option("--msgboard/--no-msgboard")] = False,
+    board_advertise_host: Annotated[
+        str,
+        typer.Option(
+            help="Optional cluster/DNS hostname for live Msgboard egress from Substrate actors"
+        ),
+    ] = "",
+    board_port: Annotated[
+        int,
+        typer.Option(help="Optional fixed TCP port for Msgboard (0 = auto-pick in 8765-8799)"),
+    ] = 0,
     max_token_budget: Annotated[
         int | None, typer.Option(help="Optional hard token cap enforced by the host LLM proxy")
     ] = None,
@@ -268,6 +278,8 @@ def evolve_cmd(
         select_best=select_best,
         verify_cmd=verify_cmd,
         msgboard=msgboard,
+        board_advertise_host=board_advertise_host,
+        board_port=board_port,
         max_token_budget=max_token_budget,
         run_id=run_id,
         out_dir=out_dir,

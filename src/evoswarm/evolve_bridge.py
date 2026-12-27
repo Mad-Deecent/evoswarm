@@ -7,10 +7,12 @@ import json
 import logging
 import os
 import re
+import socket
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from openevolve.api import run_evolution
 from openevolve.config import Config as OpenEvolveConfig
@@ -55,6 +57,16 @@ _LOG_TOKEN_RE = re.compile(
 )
 
 
+def _pick_free_port(start: int = 8765, end: int = 8799) -> int:
+    for port in range(start, end + 1):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("0.0.0.0", port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError(f"No free TCP port found in range {start}-{end}")
 def _checkpoint_sort_key(path: Path) -> tuple[int, str]:
     suffix = path.name.rsplit("_", 1)[-1]
     return (int(suffix), path.name) if suffix.isdigit() else (-1, path.name)
@@ -307,6 +319,8 @@ def run_evolve(
     select_best: bool = True,
     verify_cmd: str = "",
     msgboard: bool = False,
+    board_advertise_host: str = "",
+    board_port: int = 0,
     max_token_budget: int | None = None,
     run_id: str = "",
     out_dir: Path | str = "runs/evolve",
@@ -383,7 +397,13 @@ def run_evolve(
     use_proxy = (mode in ("pi", "swarm") and sandbox in ("local", "docker")) or (
         max_token_budget is not None
     )
-    bind_host = "0.0.0.0" if sandbox == "docker" else "127.0.0.1"
+    clean_board_host = board_advertise_host.strip().lower().rstrip(".")
+    bind_host = (
+        "0.0.0.0" if (sandbox == "docker" or (msgboard and clean_board_host)) else "127.0.0.1"
+    )
+    desired_board_port = int(board_port or 0)
+    if msgboard and sandbox == "substrate" and clean_board_host and desired_board_port == 0:
+        desired_board_port = _pick_free_port()
     probe_cfg = OpenEvolveConfig.from_yaml(cfg_path) if cfg_path is not None else OpenEvolveConfig()
     proxy_upstream = (
         base_url
@@ -408,7 +428,17 @@ def run_evolve(
             stack.callback(_sweep_run)
         endpoint: BoardEndpoint | None = None
         if msgboard:
-            endpoint = stack.enter_context(EvoSwarmBoard(out_path / "msgboard", host=bind_host))
+            endpoint = stack.enter_context(
+                EvoSwarmBoard(
+                    out_path / "msgboard",
+                    host=bind_host,
+                    port=desired_board_port,
+                )
+            )
+            if sandbox == "substrate" and clean_board_host:
+                actual_port = int(urlsplit(endpoint.url).port or desired_board_port)
+                sandbox_kwargs["board_advertise_host"] = clean_board_host
+                sandbox_kwargs["board_port"] = actual_port
         proxy_url = ""
         proxy_obj: HostLLMProxy | None = None
         if use_proxy:

@@ -69,10 +69,27 @@ def test_substrate_helpers_and_factory() -> None:
     assert name == name.lower()
     assert len(name) <= 48
 
-    policy = build_router_egress_policy("router.example.internal", jwt_expiration_seconds=600)
+    policy = build_router_egress_policy(
+        "router.example.internal",
+        jwt_expiration_seconds=600,
+        extra_http_endpoints=(("board.internal", 8765),),
+    )
+    assert len(policy["rules"]) == 2
     rule = policy["rules"][0]["http"]
     assert rule["hostnames"] == ["router.example.internal"]
     assert rule["effects"]["replaceHeaders"][0]["actorJwt"]["expirationSeconds"] == 600
+    board_rule = policy["rules"][1]["http"]
+    assert board_rule["hostnames"] == ["board.internal"]
+    assert board_rule["ports"] == {"numbers": [8765]}
+    assert "effects" not in board_rule
+
+    sb_no_board = SubstrateSandbox(session_id="s-no-board")
+    assert sb_no_board.supports_host_loopback is False
+    sb_board = SubstrateSandbox(
+        session_id="s-board", board_advertise_host="board.internal", board_port=8765
+    )
+    assert sb_board.supports_host_loopback is True
+    assert sb_board.host_url("http://127.0.0.1:8765") == "http://board.internal:8765"
 
     cmd = write_file_command("/workspace/a.py", "line = '__EVOSWARM_EOF__'\n")
     assert "__EVOSWARM_EOF___X" in cmd

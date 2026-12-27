@@ -371,3 +371,74 @@ def test_eval_shim_accepts_one_or_two_args_and_stubs_openevolve(tmp_path: Path) 
         check=True,
     )
     assert json.loads(r2.stdout)["metrics"]["combined_score"] == 3.5
+
+
+@pytest.mark.asyncio
+async def test_swarm_substrate_live_board_gated_by_advertise_host() -> None:
+    board = _FakeBoard()
+    seed = "def f():\n    return 1\n"
+    synth = _StubLLM("```python\ndef f():\n    return 2\n```")
+
+    def _sb_factory(_sid: str) -> _FakeSandbox:
+        return _FakeSandbox("def f():\n    return 3\n", "HYPOTHESIS: h\nCHANGE: c")
+
+    # Without board_advertise_host, Substrate swarm does NOT claim live board.
+    s_off = SwarmLLM(
+        model="m",
+        api_base="http://router.local/v1",
+        program_filename="sol.py",
+        seed_code=seed,
+        sandbox_backend="substrate",
+        sandbox_kwargs={"actor_router_host": "router.internal"},
+        board=board,  # type: ignore[arg-type]
+        sandbox_factory=_sb_factory,
+        synthesizer=synth,
+        select_best=False,
+    )
+    await s_off.generate("improve sol.py")
+
+    # With board_advertise_host, live board.py instructions ARE injected.
+    seen_prompts: list[str] = []
+
+    def _capture_factory(_sid: str) -> _FakeSandbox:
+        sb = _FakeSandbox("def f():\n    return 3\n", "HYPOTHESIS: h\nCHANGE: c")
+        seen_prompts.append("captured")
+        return sb
+
+    s_on = SwarmLLM(
+        model="m",
+        api_base="http://router.local/v1",
+        program_filename="sol.py",
+        seed_code=seed,
+        sandbox_backend="substrate",
+        sandbox_kwargs={
+            "actor_router_host": "router.internal",
+            "board_advertise_host": "board.internal",
+            "board_port": 8765,
+        },
+        board=board,  # type: ignore[arg-type]
+        sandbox_factory=_capture_factory,
+        synthesizer=synth,
+        select_best=False,
+    )
+    # Also spy on build_agent_task_prompt directly via monkeypatch-free inspection of commands:
+    cmds_off: list[str] = []
+    cmds_on: list[str] = []
+
+    def _rec(bag: list[str]) -> Any:
+        def _mk(_sid: str) -> _FakeSandbox:
+            class _RecSB(_FakeSandbox):
+                async def exec(self, command: str, cwd: str | None = None, env: dict[str, str] | None = None, timeout_sec: int | None = None) -> SandboxExecResult:
+                    bag.append(command)
+                    return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec)
+
+            return _RecSB("def f():\n    return 3\n", "HYPOTHESIS: h\nCHANGE: c")
+
+        return _mk
+
+    s_off.sandbox_factory = _rec(cmds_off)
+    s_on.sandbox_factory = _rec(cmds_on)
+    await s_off.generate("improve sol.py")
+    await s_on.generate("improve sol.py")
+    assert all("board.py read --unread" not in c for c in cmds_off)
+    assert any("board.py read --unread" in c for c in cmds_on)

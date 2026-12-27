@@ -22,6 +22,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -150,33 +151,45 @@ def build_router_egress_policy(
     actor_router_host: str,
     *,
     jwt_expiration_seconds: int = DEFAULT_JWT_EXPIRATION_SECONDS,
+    extra_http_endpoints: tuple[tuple[str, int], ...] = (),
 ) -> dict[str, Any]:
-    """Build a strict ATE `EgressPolicy` allowing HTTP :80 to `actor_router_host` only."""
+    """Build a strict ATE `EgressPolicy` allowing HTTP :80 to `actor_router_host` plus optional endpoints."""
     host = actor_router_host.strip().lower().rstrip(".")
     if not host:
         raise ValueError("actor_router_host must be non-empty")
-    return {
-        "rules": [
-            {
-                "http": {
-                    "hostnames": [host],
-                    "ports": {"numbers": [80]},
-                    "effects": {
-                        "replaceHeaders": [
-                            {
-                                "header": "Authorization",
-                                "prefix": "Bearer ",
-                                "actorJwt": {
-                                    "audiences": [f"http://{host}"],
-                                    "expirationSeconds": int(jwt_expiration_seconds),
-                                },
-                            }
-                        ]
-                    },
-                }
+    rules: list[dict[str, Any]] = [
+        {
+            "http": {
+                "hostnames": [host],
+                "ports": {"numbers": [80]},
+                "effects": {
+                    "replaceHeaders": [
+                        {
+                            "header": "Authorization",
+                            "prefix": "Bearer ",
+                            "actorJwt": {
+                                "audiences": [f"http://{host}"],
+                                "expirationSeconds": int(jwt_expiration_seconds),
+                            },
+                        }
+                    ]
+                },
             }
-        ]
-    }
+        }
+    ]
+    for extra_host, extra_port in extra_http_endpoints:
+        eh = extra_host.strip().lower().rstrip(".")
+        ep = int(extra_port)
+        if eh and ep > 0:
+            rules.append(
+                {
+                    "http": {
+                        "hostnames": [eh],
+                        "ports": {"numbers": [ep]},
+                    }
+                }
+            )
+    return {"rules": rules}
 
 
 class SubstrateSandbox:
@@ -194,6 +207,8 @@ class SubstrateSandbox:
         workdir: str = "/workspace",
         run_id: str = "",
         deterministic: bool = False,
+        board_advertise_host: str = "",
+        board_port: int = 0,
         ate_bin: str | None = None,
         context: str | None = None,
     ) -> None:
@@ -204,6 +219,9 @@ class SubstrateSandbox:
         self.workdir = workdir
         self.run_id = run_id
         self.deterministic = bool(deterministic)
+        self.board_advertise_host = board_advertise_host.strip().lower().rstrip(".")
+        self.board_port = int(board_port or 0)
+        self.supports_host_loopback = bool(self.board_advertise_host)
         self._ate_bin = ate_bin or _default_ate_bin()
         self._context = (
             os.environ.get("SUBSTRATE_KUBE_CONTEXT", "") if context is None else context
@@ -217,6 +235,16 @@ class SubstrateSandbox:
         self._boot_ms: float | None = None
 
     def host_url(self, url: str) -> str:
+        if not self.board_advertise_host:
+            return url
+        parts = urlsplit(url)
+        if parts.hostname in ("127.0.0.1", "localhost"):
+            netloc = (
+                f"{self.board_advertise_host}:{parts.port}"
+                if parts.port
+                else self.board_advertise_host
+            )
+            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
         return url
 
     def _run_ate(
@@ -326,7 +354,15 @@ class SubstrateSandbox:
             self.session_id, run_id=self.run_id, deterministic=self.deterministic
         )
         self._actor_name = actor_name
-        policy = build_router_egress_policy(self.actor_router_host)
+        extra_endpoints: tuple[tuple[str, int], ...] = (
+            ((self.board_advertise_host, self.board_port),)
+            if self.board_advertise_host and self.board_port > 0
+            else ()
+        )
+        policy = build_router_egress_policy(
+            self.actor_router_host,
+            extra_http_endpoints=extra_endpoints,
+        )
         try:
             proc, port, boot_ms = await asyncio.to_thread(
                 self._start_actor_sync, actor_name, policy

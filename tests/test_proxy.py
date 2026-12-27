@@ -221,3 +221,67 @@ def test_host_llm_proxy_streams_sse_and_counts_usage() -> None:
         upstream.shutdown()
         upstream.server_close()
         thread.join(timeout=5)
+
+
+def test_host_llm_proxy_estimates_prompt_and_clamps_max_tokens() -> None:
+    seen_payloads: list[dict[str, object]] = []
+
+    class _EchoUpstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            seen_payloads.append(json.loads(raw.decode("utf-8")))
+            body = json.dumps(
+                {
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUpstream)
+    u_port = upstream.server_address[1]
+    thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with HostLLMProxy(
+            upstream_base_url=f"http://127.0.0.1:{u_port}/v1",
+            max_tokens_budget=100,
+        ) as proxy:
+            # Prompt ~60 chars (~20 tokens) leaves ~80 tokens, so max_tokens=500 must clamp.
+            r1 = httpx.post(
+                f"{proxy.url}/chat/completions",
+                json={
+                    "model": "test",
+                    "max_tokens": 500,
+                    "messages": [{"role": "user", "content": "a" * 30}],
+                },
+                timeout=10,
+            )
+            assert r1.status_code == 200
+            sent_max = seen_payloads[0]["max_tokens"]
+            assert isinstance(sent_max, int) and 0 < sent_max < 100
+
+            # Huge prompt (~400 chars -> ~133 est tokens) exceeds remaining budget -> 429 pre-flight.
+            r2 = httpx.post(
+                f"{proxy.url}/chat/completions",
+                json={
+                    "model": "test",
+                    "max_tokens": 10,
+                    "messages": [{"role": "user", "content": "b" * 400}],
+                },
+                timeout=10,
+            )
+            assert r2.status_code == 429
+            assert len(seen_payloads) == 1
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        thread.join(timeout=5)
