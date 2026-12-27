@@ -564,11 +564,11 @@ class PiAgentLLM(LLMInterface):
             return f"```{lang}\n{res.code}\n```"
 
         fallback = self._fallback_llm
-        if fallback is None and self.api_base:
+        if fallback is None and (self.sandbox_llm_base_url or self.api_base):
             fallback = VLLMOpenAILLM(
                 model=self.model,
-                api_base=self.api_base,
-                api_key=self.api_key,
+                api_base=self.sandbox_llm_base_url or self.api_base,
+                api_key="EMPTY" if self.sandbox_llm_base_url else self.api_key,
                 max_tokens=self.max_tokens,
                 enable_thinking=self.enable_thinking,
             )

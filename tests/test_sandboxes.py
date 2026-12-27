@@ -19,12 +19,18 @@ from evoswarm.sandboxes.docker import rewrite_loopback_for_container
 
 
 @pytest.mark.asyncio
-async def test_local_sandbox_lifecycle_exec_timeout_and_cleanup() -> None:
+async def test_local_sandbox_lifecycle_exec_timeout_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-leak")
+    monkeypatch.setenv("EVOSWARM_TEST_SECRET", "top-secret")
     sb = LocalSandbox(session_id="local-test")
     await sb.start()
     workdir = Path(sb.workdir)
     assert workdir.exists()
     try:
+        env_check = await sb.exec('echo "K=${OPENAI_API_KEY:-NONE}|S=${EVOSWARM_TEST_SECRET:-NONE}|E=${EXTRA_VAR:-NONE}"', env={"EXTRA_VAR": "ok"})
+        assert env_check.stdout.strip() == "K=NONE|S=NONE|E=ok"
         r = await sb.exec(write_file_command(str(workdir / "hi.txt"), "hello world"))
         assert r.return_code == 0
         r2 = await sb.exec("cat hi.txt")

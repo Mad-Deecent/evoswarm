@@ -86,3 +86,125 @@ def test_compose_yaml_and_dockerfile_are_valid() -> None:
     assert "FROM node:24-slim" in dockerfile
     assert 'org.opencontainers.image.source="https://github.com/Mad-Deecent/evoswarm"' in dockerfile
     assert "@earendil-works/pi-coding-agent" in dockerfile
+
+
+def test_host_llm_proxy_atomic_budget_blocks_concurrent_overrun() -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _SlowUpstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            entered.set()
+            release.wait(timeout=5)
+            body = json.dumps(
+                {
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _SlowUpstream)
+    u_port = upstream.server_address[1]
+    thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with HostLLMProxy(
+            upstream_base_url=f"http://127.0.0.1:{u_port}/v1",
+            max_tokens_budget=100,
+        ) as proxy:
+
+            def _call(idx: int) -> int:
+                if idx == 1:
+                    entered.wait(timeout=5)
+                    time.sleep(0.05)
+                r = httpx.post(
+                    f"{proxy.url}/chat/completions",
+                    json={"model": "test", "max_tokens": 100, "messages": []},
+                    timeout=10,
+                )
+                return r.status_code
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_call, 0)
+                f2 = pool.submit(_call, 1)
+                status2 = f2.result()
+                release.set()
+                status1 = f1.result()
+
+            assert sorted([status1, status2]) == [200, 429]
+            assert proxy.stats()["blocked"] == 1
+            assert proxy.stats()["total_tokens"] == 20
+    finally:
+        release.set()
+        upstream.shutdown()
+        upstream.server_close()
+        thread.join(timeout=5)
+
+
+def test_host_llm_proxy_streams_sse_and_counts_usage() -> None:
+    seen_payloads: list[dict[str, object]] = []
+
+    class _SSEUpstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            seen_payloads.append(json.loads(raw.decode("utf-8")))
+            chunks = [
+                'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+                'data: {"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":20,"total_tokens":50}}\n\n',
+                "data: [DONE]\n\n",
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for ch in chunks:
+                self.wfile.write(ch.encode("utf-8"))
+                self.wfile.flush()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _SSEUpstream)
+    u_port = upstream.server_address[1]
+    thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with HostLLMProxy(
+            upstream_base_url=f"http://127.0.0.1:{u_port}/v1",
+            max_tokens_budget=50,
+        ) as proxy:
+            with httpx.stream(
+                "POST",
+                f"{proxy.url}/chat/completions",
+                json={"model": "test", "stream": True, "messages": []},
+                timeout=10,
+            ) as resp:
+                assert resp.status_code == 200
+                text = resp.read().decode("utf-8")
+            assert '"content":"hi"' in text
+            assert seen_payloads[0]["stream_options"] == {"include_usage": True}
+            assert proxy.stats()["total_tokens"] == 50
+
+            blocked = httpx.post(
+                f"{proxy.url}/chat/completions",
+                json={"model": "test", "stream": True, "messages": []},
+                timeout=10,
+            )
+            assert blocked.status_code == 429
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        thread.join(timeout=5)

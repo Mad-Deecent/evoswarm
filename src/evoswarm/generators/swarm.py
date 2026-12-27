@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import tempfile
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
+from openevolve.evaluation_result import EvaluationResult
 from openevolve.llm.base import LLMInterface
 
 from evoswarm.board import BoardEndpoint
+from evoswarm.evaluators.sandboxed import (
+    DEFAULT_FAILURE_SCORE,
+    SandboxedEvaluator,
+    run_evaluator_local,
+)
 from evoswarm.generators.pi_agent import (
     SandboxRunResult,
     build_agent_task_prompt,
@@ -18,7 +27,9 @@ from evoswarm.generators.pi_agent import (
     run_pi_sandbox_once,
 )
 from evoswarm.generators.vllm_openai import VLLMOpenAILLM
-from evoswarm.sandboxes import SandboxKind
+from evoswarm.sandboxes import DEFAULT_ATESPACE, SandboxKind
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ROLES: list[tuple[str, str]] = [
     (
@@ -46,13 +57,18 @@ class SwarmLLM(LLMInterface):
         api_base: str,
         api_key: str = "EMPTY",
         sandbox_llm_base_url: str = "",
+        synthesizer_model: str = "",
         program_filename: str = "solution.py",
         seed_code: str = "",
         sandbox_backend: SandboxKind = "local",
         sandbox_kwargs: dict[str, Any] | None = None,
         verify_cmd: str = "",
         evaluator_source: str = "",
-        swarm_agents: int = 2,
+        eval_sandbox: str = "none",
+        eval_image: str = "python:3.12-slim",
+        atespace: str = DEFAULT_ATESPACE,
+        select_best: bool = True,
+        swarm_agents: int = 3,
         roles: list[tuple[str, str]] | None = None,
         max_tokens: int = 4096,
         max_turns: int = 6,
@@ -63,17 +79,23 @@ class SwarmLLM(LLMInterface):
         board: BoardEndpoint | None = None,
         sandbox_factory: Callable[[str], Any] | None = None,
         synthesizer: LLMInterface | None = None,
+        candidate_evaluator: Callable[[str], EvaluationResult] | None = None,
     ) -> None:
         self.model = model
         self.api_base = api_base
         self.api_key = api_key
         self.sandbox_llm_base_url = sandbox_llm_base_url
+        self.synthesizer_model = synthesizer_model
         self.program_filename = program_filename
         self.seed_code = seed_code
         self.sandbox_backend: SandboxKind = sandbox_backend
         self.sandbox_kwargs = dict(sandbox_kwargs or {})
         self.verify_cmd = verify_cmd
         self.evaluator_source = evaluator_source
+        self.eval_sandbox = eval_sandbox
+        self.eval_image = eval_image
+        self.atespace = atespace
+        self.select_best = bool(select_best)
         self.swarm_agents = max(2, int(swarm_agents))
         self.roles = list(roles) if roles else list(DEFAULT_ROLES)
         self.max_tokens = int(max_tokens)
@@ -84,15 +106,85 @@ class SwarmLLM(LLMInterface):
         self.enable_thinking = enable_thinking
         self.board = board
         self.sandbox_factory = sandbox_factory
+        self.candidate_evaluator = candidate_evaluator
         self._synthesizer = synthesizer or VLLMOpenAILLM(
-            model=model,
-            api_base=api_base,
-            api_key=api_key,
+            model=self.synthesizer_model or model,
+            api_base=sandbox_llm_base_url or api_base,
+            api_key="EMPTY" if sandbox_llm_base_url else api_key,
             temperature=0.4,
             max_tokens=max_tokens,
             enable_thinking=enable_thinking,
         )
         self.last_usage: dict[str, int] | None = None
+        self.last_selection: dict[str, Any] | None = None
+
+    def _evaluate_candidate_sync(self, code: str) -> EvaluationResult:
+        if self.candidate_evaluator is not None:
+            return self.candidate_evaluator(code)
+        with tempfile.TemporaryDirectory(prefix="evoswarm-select-") as tmp:
+            tmp_path = Path(tmp)
+            eval_path = tmp_path / "evaluator.py"
+            prog_path = tmp_path / self.program_filename
+            eval_path.write_text(self.evaluator_source, encoding="utf-8")
+            prog_path.write_text(code, encoding="utf-8")
+            if self.eval_sandbox in ("docker", "substrate"):
+                ev = SandboxedEvaluator(
+                    evaluator_path=str(eval_path),
+                    backend=self.eval_sandbox,  # type: ignore[arg-type]
+                    program_filename=self.program_filename,
+                    image=self.eval_image,
+                    atespace=self.atespace,
+                )
+                return ev(str(prog_path))
+            return run_evaluator_local(eval_path, prog_path)
+
+    async def _select_best_candidate(
+        self, candidates: list[tuple[str, str]], lang: str
+    ) -> str | None:
+        scores: dict[str, float] = {}
+        valid: list[tuple[float, str, str]] = []
+        for name, code in candidates:
+            try:
+                res = await asyncio.to_thread(self._evaluate_candidate_sync, code)
+            except Exception as exc:  # noqa: BLE001 - treat evaluator crash as invalid
+                logger.warning("Swarm candidate %r evaluation failed: %s", name, exc)
+                continue
+            if res.artifacts.get("eval_failed") == "true":
+                continue
+            score = float(res.metrics.get("combined_score", DEFAULT_FAILURE_SCORE))
+            scores[name] = score
+            valid.append((score, name, code))
+
+        if not valid:
+            self.last_selection = {
+                "winner": None,
+                "scores": scores,
+                "synth_beat_best_individual": False,
+            }
+            return None
+
+        best_indiv = [item for item in valid if item[1] != "synthesizer"]
+        synth_entry = next((item for item in valid if item[1] == "synthesizer"), None)
+        synth_beat = False
+        if synth_entry is not None and best_indiv:
+            synth_beat = synth_entry[0] > max(item[0] for item in best_indiv)
+        elif synth_entry is not None and not best_indiv:
+            synth_beat = True
+
+        # Prefer higher score; on exact tie keep insertion order (or synthesizer if listed first).
+        winner_score, winner_name, winner_code = max(valid, key=lambda x: x[0])
+        self.last_selection = {
+            "winner": winner_name,
+            "winner_score": winner_score,
+            "scores": scores,
+            "synth_beat_best_individual": synth_beat,
+        }
+        if self.board is not None:
+            self.board.post_finding(
+                "swarm-select",
+                f"winner={winner_name} score={winner_score:.4g}",
+            )
+        return f"```{lang}\n{winner_code.strip()}\n```"
 
     async def generate(self, prompt: str, **kwargs: Any) -> str:
         sys_msg = str(kwargs.pop("system_message", "") or "")
@@ -185,13 +277,18 @@ class SwarmLLM(LLMInterface):
         p_total = 0
         c_total = 0
         sections: list[str] = []
-        for (role_name, _), res in zip(picked_roles, raw_results, strict=True):
+        indiv_candidates: list[tuple[str, str]] = []
+        for idx, ((role_name, _), res) in enumerate(zip(picked_roles, raw_results, strict=True)):
             if res is None:
                 continue
             p_total += res.prompt_tokens
             c_total += res.completion_tokens
-            if self.board is not None and res.note and res.code.strip() != start_code.strip():
+            changed = res.code.strip() != start_code.strip()
+            if self.board is not None and res.note and changed:
                 self.board.post_finding(f"swarm-{role_name}", res.note)
+            if changed and res.code.strip():
+                cand_name = role_name if sum(1 for r, _ in picked_roles if r == role_name) == 1 else f"{role_name}-{idx}"
+                indiv_candidates.append((cand_name, res.code))
             note_line = f"Note: {res.note}\n" if res.note else ""
             sections.append(
                 f"### Specialist `{role_name}` ({res.turns} turns)\n"
@@ -201,6 +298,7 @@ class SwarmLLM(LLMInterface):
 
         if not sections:
             self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+            self.last_selection = None
             return f"```{lang}\n{start_code.strip()}\n```"
 
         synth_prompt = (
@@ -221,6 +319,19 @@ class SwarmLLM(LLMInterface):
             "completion_tokens": c_total,
             "total_tokens": p_total + c_total,
         }
+
+        if self.select_best and (self.candidate_evaluator is not None or self.evaluator_source):
+            synth_code = extract_parent_code(synthesized, "").strip()
+            candidates: list[tuple[str, str]] = list(indiv_candidates)
+            if synth_code:
+                candidates.append(("synthesizer", synth_code))
+            if candidates:
+                selected = await self._select_best_candidate(candidates, lang)
+                if selected is not None:
+                    return selected
+        else:
+            self.last_selection = None
+
         return synthesized
 
 
@@ -239,7 +350,12 @@ class SwarmFactory:
         sandbox_kwargs: dict[str, Any] | None = None,
         verify_cmd: str = "",
         evaluator_source: str = "",
-        swarm_agents: int = 2,
+        eval_sandbox: str = "none",
+        eval_image: str = "python:3.12-slim",
+        atespace: str = DEFAULT_ATESPACE,
+        select_best: bool = True,
+        synthesizer_model: str = "",
+        swarm_agents: int = 3,
         roles: list[tuple[str, str]] | None = None,
         max_tokens: int = 4096,
         max_turns: int = 6,
@@ -256,6 +372,11 @@ class SwarmFactory:
         self.sandbox_kwargs = dict(sandbox_kwargs or {})
         self.verify_cmd = verify_cmd
         self.evaluator_source = evaluator_source
+        self.eval_sandbox = eval_sandbox
+        self.eval_image = eval_image
+        self.atespace = atespace
+        self.select_best = bool(select_best)
+        self.synthesizer_model = synthesizer_model
         self.swarm_agents = swarm_agents
         self.roles = roles
         self.max_tokens = max_tokens
@@ -276,12 +397,17 @@ class SwarmFactory:
             api_base=model_cfg.api_base,
             api_key=getattr(model_cfg, "api_key", None) or "EMPTY",
             sandbox_llm_base_url=self.sandbox_llm_base_url,
+            synthesizer_model=self.synthesizer_model,
             program_filename=self.program_filename,
             seed_code=self.seed_code,
             sandbox_backend=self.sandbox_backend,
             sandbox_kwargs=self.sandbox_kwargs,
             verify_cmd=self.verify_cmd,
             evaluator_source=self.evaluator_source,
+            eval_sandbox=self.eval_sandbox,
+            eval_image=self.eval_image,
+            atespace=self.atespace,
+            select_best=self.select_best,
             swarm_agents=self.swarm_agents,
             roles=self.roles,
             max_tokens=self.max_tokens,

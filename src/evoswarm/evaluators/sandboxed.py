@@ -23,6 +23,7 @@ from evoswarm.sandboxes import (
 
 EvalSandboxKind = Literal["docker", "substrate"]
 
+DEFAULT_FAILURE_SCORE: float = -1e9
 _RESULT_PREFIX = "EVOSWARM_EVAL:"
 
 _RUNNER_SCRIPT = """import importlib.util, json, sys, traceback
@@ -38,44 +39,76 @@ try:
     else:
         payload = {"metrics": dict(out), "artifacts": {}}
 except Exception:
-    payload = {"metrics": {"combined_score": 0.0}, "artifacts": {"error": traceback.format_exc()[-1500:]}}
+    payload = {
+        "metrics": {},
+        "artifacts": {"error": traceback.format_exc()[-1500:], "eval_failed": "true"},
+        "failed": True,
+    }
 print("EVOSWARM_EVAL:" + json.dumps(payload, default=str))
 """
 
 
-def _parse_payload(stdout: str, stderr: str = "") -> EvaluationResult:
+def _failure_result(error: str, failure_score: float = DEFAULT_FAILURE_SCORE) -> EvaluationResult:
+    return EvaluationResult(
+        metrics={"combined_score": failure_score},
+        artifacts={"error": error[-1500:], "eval_failed": "true"},
+    )
+
+
+def _parse_payload(
+    stdout: str,
+    stderr: str = "",
+    *,
+    failure_score: float = DEFAULT_FAILURE_SCORE,
+) -> EvaluationResult:
     for line in reversed(stdout.splitlines()):
         if line.startswith(_RESULT_PREFIX):
             try:
                 data = json.loads(line[len(_RESULT_PREFIX) :])
+                if not isinstance(data, dict):
+                    break
+                artifacts = {
+                    str(k): str(v)[:1500] for k, v in (data.get("artifacts") or {}).items()
+                }
+                if data.get("failed"):
+                    err = artifacts.get("error") or stderr or stdout or "evaluation failed"
+                    return _failure_result(err, failure_score=failure_score)
                 raw_metrics = data.get("metrics") or {}
                 metrics: dict[str, float] = {}
                 for k, v in raw_metrics.items():
-                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                    if (
+                        isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and math.isfinite(float(v))
+                    ):
                         metrics[str(k)] = float(v)
-                metrics.setdefault("combined_score", 0.0)
-                artifacts = {str(k): str(v)[:1500] for k, v in (data.get("artifacts") or {}).items()}
+                if not metrics:
+                    metrics["combined_score"] = failure_score
+                    artifacts.setdefault("eval_failed", "true")
                 return EvaluationResult(metrics=metrics, artifacts=artifacts)
             except (ValueError, TypeError):
                 break
-    return EvaluationResult(
-        metrics={"combined_score": 0.0},
-        artifacts={"error": (stderr or stdout or "evaluator produced no result")[-1500:]},
+    return _failure_result(
+        stderr or stdout or "evaluator produced no result", failure_score=failure_score
     )
 
 
 def run_evaluator_local(
-    evaluator_path: Path, program_path: Path, timeout_s: float = 60.0
+    evaluator_path: Path,
+    program_path: Path,
+    timeout_s: float = 60.0,
+    failure_score: float = DEFAULT_FAILURE_SCORE,
 ) -> EvaluationResult:
     """Run an OpenEvolve `evaluator.py` locally in an isolated subprocess."""
     cmd = [sys.executable, "-I", "-B", "-c", _RUNNER_SCRIPT, str(evaluator_path), str(program_path)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
-        return _parse_payload(proc.stdout or "", proc.stderr or "")
+        return _parse_payload(
+            proc.stdout or "", proc.stderr or "", failure_score=failure_score
+        )
     except subprocess.TimeoutExpired:
-        return EvaluationResult(
-            metrics={"combined_score": 0.0},
-            artifacts={"error": f"evaluation timed out after {timeout_s}s"},
+        return _failure_result(
+            f"evaluation timed out after {timeout_s}s", failure_score=failure_score
         )
 
 
@@ -86,6 +119,7 @@ def _run_in_docker(
     *,
     image: str,
     timeout_s: float,
+    failure_score: float = DEFAULT_FAILURE_SCORE,
 ) -> EvaluationResult:
     async def _go() -> EvaluationResult:
         sb = DockerSandbox(
@@ -105,7 +139,7 @@ def _run_in_docker(
                 f"python3 -I -B /workspace/_runner.py /workspace/evaluator.py /workspace/{program_filename}",
                 timeout_sec=int(timeout_s),
             )
-            return _parse_payload(res.stdout, res.stderr)
+            return _parse_payload(res.stdout, res.stderr, failure_score=failure_score)
         finally:
             await sb.stop()
 
@@ -121,6 +155,7 @@ def _run_in_substrate(
     atespace: str,
     timeout_s: float,
     fanout_bin: str,
+    failure_score: float = DEFAULT_FAILURE_SCORE,
 ) -> EvaluationResult:
     code = (
         f"import json, subprocess, sys, tempfile\n"
@@ -154,12 +189,16 @@ def _run_in_substrate(
     ]
     proc = subprocess.run(cmd, input=payload + "\n", capture_output=True, text=True, check=False)
     if proc.returncode != 0:
-        return EvaluationResult(
-            metrics={"combined_score": 0.0},
-            artifacts={"error": f"substrate-fanout failed: {proc.stderr.strip()[-1000:]}"},
+        return _failure_result(
+            f"substrate-fanout failed: {proc.stderr.strip()[-1000:]}",
+            failure_score=failure_score,
         )
     rec = json.loads(proc.stdout.splitlines()[0])
-    return _parse_payload(str(rec.get("stdout") or ""), str(rec.get("stderr") or ""))
+    return _parse_payload(
+        str(rec.get("stdout") or ""),
+        str(rec.get("stderr") or ""),
+        failure_score=failure_score,
+    )
 
 
 @dataclass(frozen=True)
@@ -175,6 +214,7 @@ class SandboxedEvaluator:
     timeout_s: float = 60.0
     fanout_bin: str = "substrate-fanout"
     feature_dimensions: tuple[str, ...] = ()
+    failure_score: float = DEFAULT_FAILURE_SCORE
 
     def __call__(self, program_path: str) -> EvaluationResult:
         eval_src = Path(self.evaluator_path).read_text(encoding="utf-8")
@@ -186,6 +226,7 @@ class SandboxedEvaluator:
                 self.program_filename,
                 image=self.image,
                 timeout_s=self.timeout_s,
+                failure_score=self.failure_score,
             )
         elif self.backend == "substrate":
             res = _run_in_substrate(
@@ -196,6 +237,7 @@ class SandboxedEvaluator:
                 atespace=self.atespace,
                 timeout_s=self.timeout_s,
                 fanout_bin=self.fanout_bin,
+                failure_score=self.failure_score,
             )
         else:
             raise ValueError(f"Unsupported eval sandbox backend: {self.backend!r}")
@@ -214,9 +256,12 @@ def check_evaluator_parity(
     atespace: str = DEFAULT_ATESPACE,
     timeout_s: float = 60.0,
     tol: float = 1e-9,
+    failure_score: float = DEFAULT_FAILURE_SCORE,
 ) -> dict[str, Any]:
     """Compare local vs sandboxed evaluation scores on any OpenEvolve problem."""
-    local_res = run_evaluator_local(evaluator_path, program_path, timeout_s=timeout_s)
+    local_res = run_evaluator_local(
+        evaluator_path, program_path, timeout_s=timeout_s, failure_score=failure_score
+    )
     remote_ev = SandboxedEvaluator(
         evaluator_path=str(evaluator_path),
         backend=backend,
@@ -225,10 +270,13 @@ def check_evaluator_parity(
         template=template,
         atespace=atespace,
         timeout_s=timeout_s,
+        failure_score=failure_score,
     )
     remote_res = remote_ev(str(program_path))
-    ls = float(local_res.metrics.get("combined_score", 0.0))
-    rs = float(remote_res.metrics.get("combined_score", 0.0))
+    local_failed = local_res.artifacts.get("eval_failed") == "true"
+    remote_failed = remote_res.artifacts.get("eval_failed") == "true"
+    ls = float(local_res.metrics.get("combined_score", failure_score))
+    rs = float(remote_res.metrics.get("combined_score", failure_score))
     delta = abs(ls - rs)
     return {
         "program": str(program_path),
@@ -236,8 +284,10 @@ def check_evaluator_parity(
         "backend": backend,
         "local_score": ls,
         "remote_score": rs,
+        "local_failed": local_failed,
+        "remote_failed": remote_failed,
         "delta": delta,
-        "passed": delta <= tol,
+        "passed": (not local_failed) and (not remote_failed) and (delta <= tol),
     }
 
 

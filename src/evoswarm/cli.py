@@ -187,11 +187,15 @@ def evolve_cmd(
         EvolveMode, typer.Option(help="Generator mode: vllm, pi, or swarm")
     ] = "vllm",
     sandbox: Annotated[
-        SandboxKind, typer.Option(help="Agent sandbox: local, docker, or substrate")
+        SandboxKind,
+        typer.Option(help="Agent sandbox: local (trusted code only), docker, or substrate"),
     ] = "local",
     eval_sandbox: Annotated[
-        EvalSandboxMode, typer.Option(help="Optional evaluator isolation: none, docker, or substrate")
-    ] = "none",
+        EvalSandboxMode,
+        typer.Option(
+            help="Evaluator isolation: auto (mirrors --sandbox), none, docker, or substrate"
+        ),
+    ] = "auto",
     docker_image: Annotated[
         str, typer.Option()
     ] = "ghcr.io/mad-deecent/evoswarm-sandbox:latest",
@@ -209,7 +213,18 @@ def evolve_cmd(
     parallel_evaluations: Annotated[int | None, typer.Option("--parallel")] = None,
     pi_max_turns: Annotated[int, typer.Option()] = 8,
     pi_slot_timeout: Annotated[float, typer.Option()] = 150.0,
-    swarm_agents: Annotated[int, typer.Option()] = 2,
+    swarm_agents: Annotated[int, typer.Option()] = 3,
+    synthesizer_model: Annotated[
+        str,
+        typer.Option(help="Optional separate model name for swarm synthesis (defaults to --model)"),
+    ] = "",
+    select_best: Annotated[
+        bool,
+        typer.Option(
+            "--select-best/--no-select-best",
+            help="Evaluate swarm specialists + synthesizer and return the best valid candidate",
+        ),
+    ] = True,
     verify_cmd: Annotated[
         str, typer.Option(help="Optional command Pi runs inside sandbox to verify edits")
     ] = "",
@@ -241,6 +256,8 @@ def evolve_cmd(
         pi_max_turns=pi_max_turns,
         pi_slot_timeout=pi_slot_timeout,
         swarm_agents=swarm_agents,
+        synthesizer_model=synthesizer_model,
+        select_best=select_best,
         verify_cmd=verify_cmd,
         msgboard=msgboard,
         max_token_budget=max_token_budget,

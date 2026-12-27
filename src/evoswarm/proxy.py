@@ -26,6 +26,7 @@ class HostLLMProxy:
         host: str = "127.0.0.1",
         port: int = 0,
         max_tokens_budget: int | None = None,
+        default_reservation: int = 4096,
         timeout_s: float = 180.0,
     ) -> None:
         self.upstream_base_url = upstream_base_url.rstrip("/")
@@ -33,6 +34,7 @@ class HostLLMProxy:
         self.host = host
         self.port = int(port)
         self.max_tokens_budget = max_tokens_budget
+        self.default_reservation = max(1, int(default_reservation))
         self.timeout_s = float(timeout_s)
 
         self._lock = threading.Lock()
@@ -40,6 +42,7 @@ class HostLLMProxy:
         self._prompt_tokens = 0
         self._completion_tokens = 0
         self._total_tokens = 0
+        self._reserved_tokens = 0
         self._blocked = 0
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -68,27 +71,58 @@ class HostLLMProxy:
             return f"{base}{request_path[3:]}"
         return f"{base}{request_path}"
 
-    def _budget_exceeded(self) -> bool:
+    def _reserve_tokens(self, requested_max: int | None) -> int | None:
         if self.max_tokens_budget is None:
-            return False
+            return 0
         with self._lock:
-            return self._total_tokens >= self.max_tokens_budget
+            remaining = self.max_tokens_budget - (self._total_tokens + self._reserved_tokens)
+            if remaining <= 0:
+                self._blocked += 1
+                return None
+            req = (
+                int(requested_max)
+                if requested_max is not None and requested_max > 0
+                else self.default_reservation
+            )
+            reserved = min(req, remaining)
+            self._reserved_tokens += reserved
+            return reserved
 
-    def _record_usage(self, data: bytes) -> None:
+    def _release_and_record(self, reserved: int, usage: dict[str, Any] | None) -> None:
+        with self._lock:
+            if reserved > 0:
+                self._reserved_tokens = max(0, self._reserved_tokens - reserved)
+            if isinstance(usage, dict):
+                p = int(usage.get("prompt_tokens", 0) or 0)
+                c = int(usage.get("completion_tokens", 0) or 0)
+                t = int(usage.get("total_tokens", p + c) or (p + c))
+                self._prompt_tokens += p
+                self._completion_tokens += c
+                self._total_tokens += t
+
+    @staticmethod
+    def _extract_usage_json(data: bytes) -> dict[str, Any] | None:
         try:
             parsed = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            return
+            return None
         usage = parsed.get("usage") if isinstance(parsed, dict) else None
-        if not isinstance(usage, dict):
-            return
-        p = int(usage.get("prompt_tokens", 0) or 0)
-        c = int(usage.get("completion_tokens", 0) or 0)
-        t = int(usage.get("total_tokens", p + c) or (p + c))
-        with self._lock:
-            self._prompt_tokens += p
-            self._completion_tokens += c
-            self._total_tokens += t
+        return usage if isinstance(usage, dict) else None
+
+    @staticmethod
+    def _parse_sse_usage(line: str) -> dict[str, Any] | None:
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            return None
+        payload = stripped[5:].strip()
+        if not payload or payload == "[DONE]":
+            return None
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError:
+            return None
+        usage = parsed.get("usage") if isinstance(parsed, dict) else None
+        return usage if isinstance(usage, dict) and usage else None
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         proxy = self
@@ -103,22 +137,40 @@ class HostLLMProxy:
                 self.wfile.write(raw)
 
             def _forward(self, method: str) -> None:
-                if proxy._budget_exceeded():
-                    with proxy._lock:
-                        proxy._blocked += 1
-                    self._write_json(
-                        429,
-                        {
-                            "error": {
-                                "message": "evoswarm token budget exceeded",
-                                "type": "budget_exceeded",
-                            }
-                        },
-                    )
-                    return
-
                 length = int(self.headers.get("Content-Length", "0") or 0)
                 body = self.rfile.read(length) if length > 0 else None
+                requested_max: int | None = None
+                if method == "POST" and body:
+                    try:
+                        parsed = json.loads(body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        raw_max = parsed.get("max_completion_tokens")
+                        if raw_max is None:
+                            raw_max = parsed.get("max_tokens")
+                        if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool):
+                            requested_max = int(raw_max)
+                        if parsed.get("stream") is True and "stream_options" not in parsed:
+                            parsed["stream_options"] = {"include_usage": True}
+                            body = json.dumps(parsed).encode("utf-8")
+
+                reserved = 0
+                if method == "POST":
+                    maybe_reserved = proxy._reserve_tokens(requested_max)
+                    if maybe_reserved is None:
+                        self._write_json(
+                            429,
+                            {
+                                "error": {
+                                    "message": "evoswarm token budget exceeded",
+                                    "type": "budget_exceeded",
+                                }
+                            },
+                        )
+                        return
+                    reserved = maybe_reserved
+
                 headers = {
                     "Content-Type": self.headers.get("Content-Type", "application/json"),
                 }
@@ -128,23 +180,44 @@ class HostLLMProxy:
                 target = proxy._target_url(self.path)
                 with proxy._lock:
                     proxy._requests += 1
-                try:
-                    with httpx.Client(timeout=proxy.timeout_s) as client:
-                        resp = client.request(method, target, headers=headers, content=body)
-                except httpx.HTTPError as exc:
-                    self._write_json(502, {"error": {"message": str(exc), "type": "proxy_error"}})
-                    return
 
-                content = resp.content
-                if 200 <= resp.status_code < 300 and "json" in resp.headers.get("content-type", ""):
-                    proxy._record_usage(content)
-                self.send_response(resp.status_code)
-                self.send_header(
-                    "Content-Type", resp.headers.get("content-type", "application/json")
-                )
-                self.send_header("Content-Length", str(len(content)))
-                self.end_headers()
-                self.wfile.write(content)
+                usage: dict[str, Any] | None = None
+                headers_sent = False
+                try:
+                    with (
+                        httpx.Client(timeout=proxy.timeout_s) as client,
+                        client.stream(method, target, headers=headers, content=body) as resp,
+                    ):
+                        content_type = resp.headers.get("content-type", "application/json")
+                        if "text/event-stream" in content_type.lower():
+                            self.send_response(resp.status_code)
+                            self.send_header("Content-Type", content_type)
+                            self.end_headers()
+                            headers_sent = True
+                            for line in resp.iter_lines():
+                                chunk_usage = proxy._parse_sse_usage(line)
+                                if chunk_usage is not None:
+                                    usage = chunk_usage
+                                self.wfile.write((line + "\n").encode("utf-8"))
+                                self.wfile.flush()
+                        else:
+                            content = resp.read()
+                            if 200 <= resp.status_code < 300 and "json" in content_type.lower():
+                                usage = proxy._extract_usage_json(content)
+                            self.send_response(resp.status_code)
+                            self.send_header("Content-Type", content_type)
+                            self.send_header("Content-Length", str(len(content)))
+                            self.end_headers()
+                            headers_sent = True
+                            self.wfile.write(content)
+                except httpx.HTTPError as exc:
+                    if not headers_sent:
+                        self._write_json(
+                            502, {"error": {"message": str(exc), "type": "proxy_error"}}
+                        )
+                finally:
+                    if method == "POST":
+                        proxy._release_and_record(reserved, usage)
 
             def do_GET(self) -> None:
                 self._forward("GET")

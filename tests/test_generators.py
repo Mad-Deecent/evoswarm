@@ -193,13 +193,14 @@ async def test_pi_fallback_and_swarm_peer_board_injection() -> None:
     assert len(fb.calls) == 1
     assert pi_llm.last_usage == {"prompt_tokens": 140, "completion_tokens": 40, "total_tokens": 180}
 
-    # Swarm runs parallel specialists with board CLI injected and synthesizes.
+    # Swarm runs 3 default specialists (refiner, explorer, critic) with board CLI injected.
     synth = _StubLLM("```rust\nfn solve() -> i32 {\n    99\n}\n```")
     created: list[_FakeSandbox] = []
 
     def _sb_factory(sid: str) -> _FakeSandbox:
+        val = 2 if "refiner" in sid else (3 if "explorer" in sid else 4)
         sb = _FakeSandbox(
-            f"fn solve() -> i32 {{\n    {2 if 'refiner' in sid else 3}\n}}\n",
+            f"fn solve() -> i32 {{\n    {val}\n}}\n",
             f"HYPOTHESIS: {sid}\nCHANGE: updated value",
         )
         created.append(sb)
@@ -208,16 +209,89 @@ async def test_pi_fallback_and_swarm_peer_board_injection() -> None:
     swarm = SwarmLLM(
         model="test-model",
         api_base="http://router.local/v1",
+        sandbox_llm_base_url="http://127.0.0.1:4321/v1",
+        synthesizer_model="strong-synth-model",
         program_filename="solve.rs",
         seed_code=seed,
         sandbox_backend="local",
-        swarm_agents=2,
         board=board,  # type: ignore[arg-type]
         sandbox_factory=_sb_factory,
         synthesizer=synth,
     )
     out2 = await swarm.generate("improve solve.rs")
     assert "99" in out2
-    assert len(created) == 2
+    assert len(created) == 3
     assert all(sb.stopped for sb in created)
     assert all("board.py" in "\n".join(sb.commands) for sb in created)
+
+    # Default synthesizer uses synthesizer_model and sandbox_llm_base_url proxy.
+    default_swarm = SwarmLLM(
+        model="small-model",
+        api_base="http://real.upstream/v1",
+        api_key="sk-secret",
+        sandbox_llm_base_url="http://127.0.0.1:4321/v1",
+        synthesizer_model="synth-model",
+        program_filename="solve.rs",
+        seed_code=seed,
+    )
+    assert default_swarm._synthesizer.model == "synth-model"  # type: ignore[attr-defined]
+    assert default_swarm._synthesizer.api_base == "http://127.0.0.1:4321/v1"  # type: ignore[attr-defined]
+    assert default_swarm._synthesizer.api_key == "EMPTY"  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_swarm_competitive_selection_beats_bad_synthesis() -> None:
+    from openevolve.evaluation_result import EvaluationResult
+
+    seed = "def score():\n    return 0\n"
+
+    def _sb_factory(sid: str) -> _FakeSandbox:
+        val = 10 if "explorer" in sid else 2
+        return _FakeSandbox(f"def score():\n    return {val}\n", f"HYPOTHESIS: {sid}\nCHANGE: ok")
+
+    def _eval(code: str) -> EvaluationResult:
+        if "return 10" in code:
+            return EvaluationResult(metrics={"combined_score": 10.0}, artifacts={})
+        if "return 2" in code:
+            return EvaluationResult(metrics={"combined_score": 2.0}, artifacts={})
+        if "return 1" in code:
+            return EvaluationResult(metrics={"combined_score": 1.0}, artifacts={})
+        if "return 50" in code:
+            return EvaluationResult(metrics={"combined_score": 50.0}, artifacts={})
+        return EvaluationResult(metrics={"combined_score": -1e9}, artifacts={"eval_failed": "true"})
+
+    # Synthesizer degrades explorer's 10 -> 1; selection must return explorer's 10.
+    bad_synth = _StubLLM("```python\ndef score():\n    return 1\n```")
+    swarm = SwarmLLM(
+        model="m",
+        api_base="http://router.local/v1",
+        program_filename="sol.py",
+        seed_code=seed,
+        sandbox_backend="local",
+        sandbox_factory=_sb_factory,
+        synthesizer=bad_synth,
+        candidate_evaluator=_eval,
+    )
+    out = await swarm.generate("improve sol.py")
+    assert "return 10" in out
+    assert swarm.last_selection is not None
+    assert swarm.last_selection["winner"] == "explorer"
+    assert swarm.last_selection["synth_beat_best_individual"] is False
+
+    # When synthesizer wins (50 > 10), return synthesizer.
+    good_synth = _StubLLM("```python\ndef score():\n    return 50\n```")
+    swarm2 = SwarmLLM(
+        model="m",
+        api_base="http://router.local/v1",
+        program_filename="sol.py",
+        seed_code=seed,
+        sandbox_backend="local",
+        sandbox_factory=_sb_factory,
+        synthesizer=good_synth,
+        candidate_evaluator=_eval,
+    )
+    out2 = await swarm2.generate("improve sol.py")
+    assert "return 50" in out2
+    assert swarm2.last_selection is not None
+    assert swarm2.last_selection["winner"] == "synthesizer"
+    assert swarm2.last_selection["synth_beat_best_individual"] is True

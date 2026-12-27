@@ -62,11 +62,11 @@ def test_extract_usage_totals_prefers_log_and_numeric_checkpoints(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_mcp_server_registers_tools_and_recommends() -> None:
+async def test_mcp_server_registers_tools_and_recommends(tmp_path: Path) -> None:
     pytest.importorskip("mcp")
     from evoswarm.mcp_server import build_mcp_server
 
-    server = build_mcp_server()
+    server = build_mcp_server(registry_dir=tmp_path / "reg")
     tools = await server.list_tools()
     names = {t.name for t in tools}
     assert {
@@ -81,3 +81,124 @@ async def test_mcp_server_registers_tools_and_recommends() -> None:
 
     res = await server.call_tool("run_status", {"run_id": "missing"})
     assert "unknown run_id" in json.dumps(res, default=str)
+
+
+def test_evaluator_failure_sentinel_and_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from openevolve.evaluation_result import EvaluationResult
+
+    from evoswarm.evaluators.sandboxed import DEFAULT_FAILURE_SCORE, check_evaluator_parity
+
+    prog = tmp_path / "prog.py"
+    ev = tmp_path / "ev.py"
+    prog.write_text("x = 1\n", encoding="utf-8")
+    ev.write_text(
+        "def evaluate(p):\n    raise RuntimeError('boom')\n",
+        encoding="utf-8",
+    )
+    res = run_evaluator_local(ev, prog)
+    assert res.artifacts.get("eval_failed") == "true"
+    assert res.metrics["combined_score"] == DEFAULT_FAILURE_SCORE
+    assert res.metrics["combined_score"] < -5.0
+
+    # Parity must fail when either side reports eval_failed.
+    monkeypatch.setattr(
+        "evoswarm.evaluators.sandboxed.SandboxedEvaluator.__call__",
+        lambda self, p: EvaluationResult(
+            metrics={"combined_score": DEFAULT_FAILURE_SCORE},
+            artifacts={"eval_failed": "true"},
+        ),
+    )
+    parity = check_evaluator_parity(prog, ev, backend="docker")
+    assert parity["passed"] is False
+    assert parity["local_failed"] is True
+    assert parity["remote_failed"] is True
+
+
+def test_build_openevolve_config_forwards_proxy_url_and_eval_auto(tmp_path: Path) -> None:
+    from evoswarm.evolve_bridge import build_openevolve_config, resolve_eval_sandbox
+
+    assert resolve_eval_sandbox("local", "auto") == "none"
+    assert resolve_eval_sandbox("docker", "auto") == "docker"
+    assert resolve_eval_sandbox("substrate", "auto") == "substrate"
+    assert resolve_eval_sandbox("docker", "none") == "none"
+
+    prog = tmp_path / "prog.py"
+    ev = tmp_path / "ev.py"
+    prog.write_text("x = 1\n", encoding="utf-8")
+    ev.write_text("def evaluate(p):\n    return {'combined_score': 1.0}\n", encoding="utf-8")
+
+    proxy_url = "http://127.0.0.1:45678/v1"
+    for mode in ("vllm", "pi", "swarm"):
+        cfg = build_openevolve_config(
+            prog,
+            ev,
+            mode=mode,  # type: ignore[arg-type]
+            sandbox="docker",
+            base_url="http://real.upstream/v1",
+            api_key="sk-secret",
+            sandbox_llm_base_url=proxy_url,
+            synthesizer_model="synth-x",
+        )
+        m_cfg = cfg.llm.models[0]
+        if mode == "vllm":
+            assert m_cfg.api_base == proxy_url
+            assert m_cfg.api_key == "EMPTY"
+        else:
+            assert m_cfg.init_client.sandbox_llm_base_url == proxy_url  # type: ignore[attr-defined]
+            if mode == "swarm":
+                assert m_cfg.init_client.swarm_agents == 3  # type: ignore[attr-defined]
+                assert m_cfg.init_client.synthesizer_model == "synth-x"  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_mcp_persistence_and_real_stop_run(tmp_path: Path) -> None:
+    pytest.importorskip("mcp")
+    import os
+
+    from evoswarm.mcp_server import _pid_alive, build_mcp_server
+
+    reg_dir = tmp_path / "reg"
+    prog = tmp_path / "prog.py"
+    ev = tmp_path / "ev.py"
+    prog.write_text("x = 1\n", encoding="utf-8")
+    ev.write_text(
+        "import time\ndef evaluate(p):\n    time.sleep(30)\n    return {'combined_score': 1.0}\n",
+        encoding="utf-8",
+    )
+
+    server1 = build_mcp_server(registry_dir=reg_dir)
+    started_raw = await server1.call_tool(
+        "start_evolve",
+        {
+            "initial_program": str(prog),
+            "evaluator": str(ev),
+            "mode": "vllm",
+            "sandbox": "local",
+            "eval_sandbox": "none",
+            "iterations": 2,
+            "out_dir": str(tmp_path / "out"),
+        },
+    )
+    payload = json.loads(started_raw.content[0].text)
+    run_id = payload["run_id"]
+    pid = int(payload["pid"])
+    try:
+        # Simulate MCP server restart with a brand-new server instance reading the same registry_dir.
+        server2 = build_mcp_server(registry_dir=reg_dir)
+        status_raw = await server2.call_tool("run_status", {"run_id": run_id})
+        status_payload = json.loads(status_raw.content[0].text)
+        assert status_payload["run_id"] == run_id
+        assert status_payload["status"] == "running"
+
+        stop_raw = await server2.call_tool("stop_run", {"run_id": run_id})
+        stop_payload = json.loads(stop_raw.content[0].text)
+        assert stop_payload["status"] == "cancelled"
+        assert stop_payload["confirmed_stopped"] is True
+        assert not _pid_alive(pid)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    finally:
+        if _pid_alive(pid):
+            import signal
+
+            os.killpg(pid, signal.SIGKILL)

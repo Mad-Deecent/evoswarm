@@ -1,4 +1,9 @@
-"""Local temporary-directory sandbox backend (zero Docker or cluster setup)."""
+"""Local temporary-directory sandbox backend (trusted code only).
+
+Runs shell subprocesses in a temp directory with a sanitized environment by
+default (no credential inheritance). It is NOT a filesystem or network security
+boundary — use `docker` or `substrate` for untrusted code.
+"""
 
 from __future__ import annotations
 
@@ -11,16 +16,57 @@ from pathlib import Path
 
 from evoswarm.sandboxes.base import SandboxExecResult
 
+SAFE_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "TERM",
+    "VIRTUAL_ENV",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+)
+
+
+def _sanitized_env(workdir: str, extra: dict[str, str] | None) -> dict[str, str]:
+    clean: dict[str, str] = {}
+    for key in SAFE_ENV_KEYS:
+        if key in os.environ:
+            clean[key] = os.environ[key]
+    for key, val in os.environ.items():
+        if key.startswith("LC_"):
+            clean[key] = val
+    clean.setdefault("TMPDIR", workdir)
+    if extra:
+        clean.update(extra)
+    return clean
+
 
 class LocalSandbox:
-    """Isolated temp workspace running commands in a subprocess group."""
+    """Temp workspace running commands in a subprocess group (trusted code only).
+
+    Strips host secrets from the subprocess environment unless `inherit_env=True`.
+    Provides no filesystem or network isolation; prefer `docker` or `substrate`
+    when running untrusted generated code.
+    """
 
     supports_host_loopback = True
 
-    def __init__(self, *, session_id: str, workdir: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        workdir: str = "",
+        inherit_env: bool = False,
+    ) -> None:
         self.session_id = session_id
         self._explicit_workdir = workdir
         self.workdir = workdir
+        self.inherit_env = inherit_env
         self._tmpdir: str | None = None
 
     def host_url(self, url: str) -> str:
@@ -45,9 +91,12 @@ class LocalSandbox:
             raise RuntimeError("LocalSandbox is not started")
         target_cwd = cwd or self.workdir
         Path(target_cwd).mkdir(parents=True, exist_ok=True)
-        run_env = os.environ.copy()
-        if env:
-            run_env.update(env)
+        if self.inherit_env:
+            run_env = os.environ.copy()
+            if env:
+                run_env.update(env)
+        else:
+            run_env = _sanitized_env(self.workdir, env)
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=target_cwd,

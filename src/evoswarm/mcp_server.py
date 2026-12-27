@@ -1,43 +1,96 @@
 """Thin stdio MCP server exposing evoswarm's Legion & OpenEvolve functions.
 
 Imports `mcp` lazily so base installs without `evoswarm[mcp]` stay lightweight.
+Spawns background runs as real process-group subprocesses and persists run
+records as JSON files so status, logs, board reads, and cancellation survive
+MCP server restarts.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
 import uuid
-from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from evoswarm.evolve_bridge import EvolveMode, run_evolve
 from evoswarm.legion_bridge import (
     LegionBackend,
     Tier,
     recommend_evolve_config,
     recommend_legion_spec,
-    run_legion_spec,
 )
 from evoswarm.legion_bridge import validate_legion_spec as _validate_legion_spec
-from evoswarm.sandboxes import SandboxKind
+
+DEFAULT_REGISTRY_DIR = Path("runs") / ".evoswarm_runs"
 
 
-@dataclass
-class RunRecord:
-    """In-memory handle for a background MCP-launched swarm or evolution run."""
-
-    run_id: str
-    kind: Literal["swarm", "evolve"]
-    status: str = "running"
-    out_dir: str = ""
-    summary: dict[str, Any] = field(default_factory=dict)
-    error: str = ""
-    task: asyncio.Task[None] | None = None
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
 
 
-_RUNS: dict[str, RunRecord] = {}
+def _pid_alive(pid: int | None) -> bool:
+    if pid is None or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # Treat zombie processes as exited on Linux if /proc is available.
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            fields = stat_path.read_text(encoding="utf-8").split()
+            if len(fields) >= 3 and fields[2] == "Z":
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def _record_path(registry_dir: Path, run_id: str) -> Path:
+    return registry_dir / f"{run_id}.json"
+
+
+def _save_record(registry_dir: Path, rec: dict[str, Any]) -> None:
+    registry_dir.mkdir(parents=True, exist_ok=True)
+    target = _record_path(registry_dir, rec["run_id"])
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(rec, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(target)
+
+
+def _load_record(registry_dir: Path, run_id: str) -> dict[str, Any] | None:
+    path = _record_path(registry_dir, run_id)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _load_summary_if_exists(out_dir: str) -> dict[str, Any]:
+    if not out_dir:
+        return {}
+    summary_path = Path(out_dir) / "summary.json"
+    if not summary_path.exists():
+        return {}
+    try:
+        data = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _read_board_messages(out_dir: str, limit: int = 20) -> list[dict[str, Any]]:
@@ -50,7 +103,43 @@ def _read_board_messages(out_dir: str, limit: int = 20) -> list[dict[str, Any]]:
         return endpoint.read_messages(limit=limit)
 
 
-def build_mcp_server() -> Any:
+async def _terminate_process_group(
+    pid: int,
+    proc: asyncio.subprocess.Process | None,
+    *,
+    grace_s: float = 5.0,
+) -> bool:
+    """Send SIGTERM then SIGKILL to a process group and confirm exit."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGTERM)
+
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if proc is not None and proc.returncode is not None:
+            return True
+        if not _pid_alive(pid):
+            return True
+        await asyncio.sleep(0.1)
+
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+
+    if proc is not None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+    kill_deadline = time.monotonic() + 2.0
+    while time.monotonic() < kill_deadline:
+        if proc is not None and proc.returncode is not None:
+            return True
+        if not _pid_alive(pid):
+            return True
+        await asyncio.sleep(0.05)
+
+    return not _pid_alive(pid)
+
+
+def build_mcp_server(registry_dir: Path | str | None = None) -> Any:
     """Build the `MCPServer` instance with all evoswarm tools registered."""
     try:
         from mcp.server.mcpserver import MCPServer
@@ -59,7 +148,87 @@ def build_mcp_server() -> Any:
             "Install evoswarm[mcp] to run `evoswarm mcp` (missing `mcp>=2.0`)."
         ) from exc
 
+    reg_dir = Path(registry_dir) if registry_dir is not None else DEFAULT_REGISTRY_DIR
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    live_procs: dict[str, asyncio.subprocess.Process] = {}
+    watchers: dict[str, asyncio.Task[None]] = {}
     server = MCPServer("evoswarm")
+
+    def _reconcile(rec: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(rec.get("run_id", ""))
+        proc = live_procs.get(run_id)
+        if rec.get("status") in ("running", "cancelling"):
+            still_alive = (
+                (proc is not None and proc.returncode is None)
+                if proc is not None
+                else _pid_alive(rec.get("pid"))
+            )
+            if not still_alive:
+                summary = _load_summary_if_exists(str(rec.get("out_dir", "")))
+                if summary:
+                    rec["summary"] = summary
+                if rec.get("status") == "cancelling":
+                    rec["status"] = "cancelled"
+                elif proc is not None and proc.returncode is not None:
+                    rec["status"] = "completed" if proc.returncode == 0 else "failed"
+                    rec["returncode"] = proc.returncode
+                else:
+                    rec["status"] = "completed" if summary else "exited"
+                rec.setdefault("finished_at", _utc_now())
+                _save_record(reg_dir, rec)
+        return rec
+
+    async def _launch_subprocess(
+        *,
+        run_id: str,
+        kind: str,
+        out_dir: str,
+        cmd: list[str],
+    ) -> dict[str, Any]:
+        log_path = reg_dir / f"{run_id}.log"
+        log_file = log_path.open("wb")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        finally:
+            log_file.close()
+
+        rec: dict[str, Any] = {
+            "run_id": run_id,
+            "kind": kind,
+            "status": "running",
+            "pid": proc.pid,
+            "out_dir": out_dir,
+            "log_path": str(log_path),
+            "created_at": _utc_now(),
+            "finished_at": None,
+            "returncode": None,
+            "summary": {},
+            "error": "",
+        }
+        live_procs[run_id] = proc
+        _save_record(reg_dir, rec)
+
+        async def _watch() -> None:
+            rc = await proc.wait()
+            current = _load_record(reg_dir, run_id) or rec
+            current["returncode"] = rc
+            current["finished_at"] = _utc_now()
+            summary = _load_summary_if_exists(str(current.get("out_dir", "")))
+            if summary:
+                current["summary"] = summary
+            if current.get("status") not in ("cancelled", "cancelling"):
+                current["status"] = "completed" if rc == 0 else "failed"
+            elif current.get("status") == "cancelling":
+                current["status"] = "cancelled"
+            _save_record(reg_dir, current)
+
+        watchers[run_id] = asyncio.create_task(_watch())
+        return rec
 
     @server.tool()
     def recommend_config(
@@ -96,26 +265,18 @@ def build_mcp_server() -> Any:
 
     @server.tool()
     async def start_swarm(spec_path: str, prompt: str = "", until: str = "idle") -> str:
-        """Launch a Legion `spec.yaml` swarm in the background and return its `run_id`."""
+        """Launch a Legion `spec.yaml` swarm as a managed subprocess and return its `run_id`."""
         run_id = f"swarm-{uuid.uuid4().hex[:8]}"
-        rec = RunRecord(run_id=run_id, kind="swarm", out_dir=str(Path(spec_path).parent))
-        _RUNS[run_id] = rec
-
-        async def _job() -> None:
-            try:
-                proc = await asyncio.to_thread(
-                    run_legion_spec, spec_path, prompt=prompt or None, until=until
-                )
-                rec.summary = {"returncode": proc.returncode, "spec_path": spec_path}
-                rec.status = "completed" if proc.returncode == 0 else "failed"
-            except asyncio.CancelledError:
-                rec.status = "cancelled"
-            except Exception as exc:  # noqa: BLE001
-                rec.status = "failed"
-                rec.error = str(exc)
-
-        rec.task = asyncio.create_task(_job())
-        return json.dumps({"run_id": run_id, "status": rec.status})
+        cmd = [sys.executable, "-m", "evoswarm.cli", "swarm", "run", spec_path, "--until", until]
+        if prompt:
+            cmd.extend(["--prompt", prompt])
+        rec = await _launch_subprocess(
+            run_id=run_id,
+            kind="swarm",
+            out_dir=str(Path(spec_path).parent),
+            cmd=cmd,
+        )
+        return json.dumps({"run_id": run_id, "status": rec["status"], "pid": rec["pid"]})
 
     @server.tool()
     async def start_evolve(
@@ -124,81 +285,105 @@ def build_mcp_server() -> Any:
         config_path: str = "",
         mode: str = "vllm",
         sandbox: str = "local",
+        eval_sandbox: str = "auto",
         iterations: int = 10,
+        swarm_agents: int = 3,
+        synthesizer_model: str = "",
+        max_token_budget: int | None = None,
         msgboard: bool = False,
         out_dir: str = "",
     ) -> str:
-        """Launch an OpenEvolve run in the background and return its `run_id`."""
+        """Launch an OpenEvolve run as a managed subprocess and return its `run_id`."""
         run_id = f"evolve-{uuid.uuid4().hex[:8]}"
         target_out = out_dir or str(Path("runs") / run_id)
-        rec = RunRecord(run_id=run_id, kind="evolve", out_dir=target_out)
-        _RUNS[run_id] = rec
-        resolved_mode: EvolveMode = mode if mode in ("vllm", "pi", "swarm") else "vllm"  # type: ignore[assignment]
-        resolved_sandbox: SandboxKind = (
-            sandbox if sandbox in ("local", "docker", "substrate") else "local"  # type: ignore[assignment]
+        cmd = [
+            sys.executable,
+            "-m",
+            "evoswarm.cli",
+            "evolve",
+            initial_program,
+            evaluator,
+            "--mode",
+            mode,
+            "--sandbox",
+            sandbox,
+            "--eval-sandbox",
+            eval_sandbox,
+            "--iterations",
+            str(iterations),
+            "--swarm-agents",
+            str(swarm_agents),
+            "--out-dir",
+            target_out,
+        ]
+        if config_path:
+            cmd.extend(["--config", config_path])
+        if synthesizer_model:
+            cmd.extend(["--synthesizer-model", synthesizer_model])
+        if max_token_budget is not None:
+            cmd.extend(["--max-token-budget", str(max_token_budget)])
+        if msgboard:
+            cmd.append("--msgboard")
+        rec = await _launch_subprocess(
+            run_id=run_id,
+            kind="evolve",
+            out_dir=target_out,
+            cmd=cmd,
         )
-
-        async def _job() -> None:
-            try:
-                summary = await asyncio.to_thread(
-                    run_evolve,
-                    initial_program,
-                    evaluator,
-                    config_path=config_path or None,
-                    mode=resolved_mode,
-                    sandbox=resolved_sandbox,
-                    iterations=iterations,
-                    msgboard=msgboard,
-                    out_dir=target_out,
-                )
-                rec.summary = summary
-                rec.status = "completed"
-            except asyncio.CancelledError:
-                rec.status = "cancelled"
-            except Exception as exc:  # noqa: BLE001
-                rec.status = "failed"
-                rec.error = str(exc)
-
-        rec.task = asyncio.create_task(_job())
-        return json.dumps({"run_id": run_id, "status": rec.status, "out_dir": target_out})
+        return json.dumps(
+            {
+                "run_id": run_id,
+                "status": rec["status"],
+                "pid": rec["pid"],
+                "out_dir": target_out,
+            }
+        )
 
     @server.tool()
     def read_board(run_id: str, limit: int = 20) -> str:
         """Read recent Msgboard messages from a run's shared channel."""
-        rec = _RUNS.get(run_id)
+        rec = _load_record(reg_dir, run_id)
         if rec is None:
             return json.dumps({"error": f"unknown run_id: {run_id}"})
-        msgs = _read_board_messages(rec.out_dir, limit=limit)
+        msgs = _read_board_messages(str(rec.get("out_dir", "")), limit=limit)
         return json.dumps({"run_id": run_id, "messages": msgs}, indent=2)
 
     @server.tool()
     def run_status(run_id: str) -> str:
-        """Return current status and summary for a background run."""
-        rec = _RUNS.get(run_id)
+        """Return persisted status and summary for a background run."""
+        rec = _load_record(reg_dir, run_id)
         if rec is None:
             return json.dumps({"error": f"unknown run_id: {run_id}"})
-        return json.dumps(
-            {
-                "run_id": rec.run_id,
-                "kind": rec.kind,
-                "status": rec.status,
-                "out_dir": rec.out_dir,
-                "summary": rec.summary,
-                "error": rec.error,
-            },
-            indent=2,
-        )
+        rec = _reconcile(rec)
+        return json.dumps(rec, indent=2)
 
     @server.tool()
-    def stop_run(run_id: str) -> str:
-        """Cancel a running background task cleanly."""
-        rec = _RUNS.get(run_id)
+    async def stop_run(run_id: str) -> str:
+        """Terminate a running subprocess group cleanly and confirm exit."""
+        rec = _load_record(reg_dir, run_id)
         if rec is None:
             return json.dumps({"error": f"unknown run_id: {run_id}"})
-        if rec.task is not None and not rec.task.done():
-            rec.task.cancel()
-            rec.status = "cancelling"
-        return json.dumps({"run_id": run_id, "status": rec.status})
+        pid = rec.get("pid")
+        proc = live_procs.get(run_id)
+        confirmed = True
+        if pid is not None and _pid_alive(int(pid)):
+            rec["status"] = "cancelling"
+            _save_record(reg_dir, rec)
+            confirmed = await _terminate_process_group(int(pid), proc)
+            rec["status"] = "cancelled" if confirmed else "stop_failed"
+            rec["finished_at"] = _utc_now()
+            _save_record(reg_dir, rec)
+        elif rec.get("status") in ("running", "cancelling"):
+            rec["status"] = "cancelled"
+            rec["finished_at"] = _utc_now()
+            _save_record(reg_dir, rec)
+        return json.dumps(
+            {
+                "run_id": run_id,
+                "status": rec["status"],
+                "confirmed_stopped": confirmed,
+            }
+        )
 
     return server
 

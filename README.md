@@ -57,7 +57,8 @@ uv run evoswarm evolve demo/initial_program.py demo/evaluator.py \
 ```
 
 - **Outputs:** `runs/demo/summary.json` (score, tokens, wall time), `runs/demo/best/best_program.py` (winning code), and `runs/demo/logs/` (full run log).
-- **Zero-secret sandboxes:** In `pi` and `swarm` modes on `local` or `docker`, `evoswarm` starts a host-side proxy (`HostLLMProxy`) automatically — API keys never enter containers (they only see `EMPTY`), and `--max-token-budget` enforces a hard run-level cap.
+- **Zero-secret sandboxes & hard budgets:** On `local` and `docker` (or whenever `--max-token-budget` is set), `evoswarm` starts a host-side proxy (`HostLLMProxy`) and routes all `vllm`, `pi`, fallback, and swarm synthesizer calls through it. API keys never enter containers (they only see `EMPTY`), and `--max-token-budget` enforces atomic reservations across both JSON and SSE streaming responses.
+- **Evaluator isolation:** `--eval-sandbox` defaults to `auto`, automatically mirroring `--sandbox` (`docker` runs evaluators in `--network none` containers; `substrate` runs in gVisor sandboxes; `local` runs on the host).
 - **Tip — persistent board:** If you want a long-lived Msgboard across runs, run `docker compose --profile board up -d msgboard` (serves on `http://127.0.0.1:8765`).
 
 ## 3 Ways to Use It
@@ -92,7 +93,7 @@ evoswarm evolve my-problem/initial_program.py my-problem/evaluator.py \
 | --- | --- |
 | `vllm` | Fast single-shot code generation (OpenAI-compatible / vLLM, with `--enable-thinking` / `--no-thinking`). |
 | `pi` | Multi-turn Pi coding agent that edits and verifies your file inside a sandbox (falls back to a single-shot rewrite if it exits without editing). |
-| `swarm` | Parallel Pi specialists collaborating live over a shared `msgboard` channel (`post` / `read` / `wait`), then synthesized into one candidate. |
+| `swarm` | Parallel Pi specialists (`refiner`, `explorer`, `critic` by default) collaborating over `msgboard`, synthesized with optional `--synthesizer-model` and competitive selection (`--select-best`) so the best verified candidate wins. |
 
 You can also import the factories directly into existing OpenEvolve Python code:
 
@@ -134,7 +135,7 @@ Example MCP client config (Claude Code, Cursor, Codex, Antigravity):
 
 | Backend | Best for | Setup |
 | --- | --- | --- |
-| `local` | Fast iteration on your laptop | None (isolated temp dir) |
+| `local` | Fast iteration on trusted code only | None (temp dir with sanitized env; no filesystem/network boundary) |
 | `docker` | Safer container isolation | Docker Desktop or Podman |
 | `substrate` | Large-scale gVisor sandboxes with actor JWTs | Set `EVOSWARM_ATESPACE` and `EVOSWARM_ACTOR_ROUTER_HOST` |
 

@@ -28,7 +28,20 @@ from evoswarm.sandboxes import (
 )
 
 EvolveMode = Literal["vllm", "pi", "swarm"]
-EvalSandboxMode = Literal["none", "docker", "substrate"]
+EvalSandboxMode = Literal["auto", "none", "docker", "substrate"]
+
+
+def resolve_eval_sandbox(
+    sandbox: SandboxKind, eval_sandbox: EvalSandboxMode
+) -> Literal["none", "docker", "substrate"]:
+    """Resolve `eval_sandbox='auto'` to mirror the agent sandbox backend."""
+    if eval_sandbox == "auto":
+        if sandbox == "docker":
+            return "docker"
+        if sandbox == "substrate":
+            return "substrate"
+        return "none"
+    return eval_sandbox
 
 _LOG_TOKEN_RE = re.compile(
     r"Total LLM Token Usage \((\d+) calls\): "
@@ -108,6 +121,11 @@ def _make_factory(
     pi_max_turns: int,
     pi_slot_timeout: float,
     swarm_agents: int,
+    synthesizer_model: str,
+    select_best: bool,
+    resolved_eval_sandbox: str,
+    eval_image: str,
+    atespace: str,
     verify_cmd: str,
     board: BoardEndpoint | None,
     sandbox_llm_base_url: str = "",
@@ -144,6 +162,11 @@ def _make_factory(
             sandbox_kwargs=sandbox_kwargs,
             verify_cmd=verify_cmd,
             evaluator_source=evaluator_source,
+            eval_sandbox=resolved_eval_sandbox,
+            eval_image=eval_image,
+            atespace=atespace,
+            select_best=select_best,
+            synthesizer_model=synthesizer_model,
             swarm_agents=swarm_agents,
             max_tokens=max_tokens,
             max_turns=min(pi_max_turns, 6),
@@ -171,7 +194,12 @@ def build_openevolve_config(
     parallel_evaluations: int | None = None,
     pi_max_turns: int = 8,
     pi_slot_timeout: float = 150.0,
-    swarm_agents: int = 2,
+    swarm_agents: int = 3,
+    synthesizer_model: str = "",
+    select_best: bool = True,
+    resolved_eval_sandbox: str = "none",
+    eval_image: str = "python:3.12-slim",
+    atespace: str = DEFAULT_ATESPACE,
     verify_cmd: str = "",
     board: BoardEndpoint | None = None,
     sandbox_llm_base_url: str = "",
@@ -216,6 +244,9 @@ def build_openevolve_config(
             m_cfg.api_base = resolved_base
         if api_key or not m_cfg.api_key:
             m_cfg.api_key = resolved_key
+        if sandbox_llm_base_url and mode == "vllm":
+            m_cfg.api_base = sandbox_llm_base_url
+            m_cfg.api_key = "EMPTY"
         m_cfg.init_client = _make_factory(  # type: ignore[assignment]
             mode,
             program_path=initial_program,
@@ -228,8 +259,14 @@ def build_openevolve_config(
             pi_max_turns=pi_max_turns,
             pi_slot_timeout=pi_slot_timeout,
             swarm_agents=swarm_agents,
+            synthesizer_model=synthesizer_model,
+            select_best=select_best,
+            resolved_eval_sandbox=resolved_eval_sandbox,
+            eval_image=eval_image,
+            atespace=atespace,
             verify_cmd=verify_cmd,
             board=board,
+            sandbox_llm_base_url=sandbox_llm_base_url,
         )
         if mode in ("pi", "swarm"):
             m_cfg.timeout = max(int(m_cfg.timeout or 0), int(pi_slot_timeout) + 90)
@@ -245,7 +282,7 @@ def run_evolve(
     config_path: Path | str | None = None,
     mode: EvolveMode = "vllm",
     sandbox: SandboxKind = "local",
-    eval_sandbox: EvalSandboxMode = "none",
+    eval_sandbox: EvalSandboxMode = "auto",
     docker_image: str = "ghcr.io/mad-deecent/evoswarm-sandbox:latest",
     eval_image: str = "python:3.12-slim",
     atespace: str = DEFAULT_ATESPACE,
@@ -259,7 +296,9 @@ def run_evolve(
     parallel_evaluations: int | None = None,
     pi_max_turns: int = 8,
     pi_slot_timeout: float = 150.0,
-    swarm_agents: int = 2,
+    swarm_agents: int = 3,
+    synthesizer_model: str = "",
+    select_best: bool = True,
     verify_cmd: str = "",
     msgboard: bool = False,
     max_token_budget: int | None = None,
@@ -271,6 +310,7 @@ def run_evolve(
     cfg_path = Path(config_path).resolve() if config_path else None
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
+    effective_eval_sandbox = resolve_eval_sandbox(sandbox, eval_sandbox)
 
     sandbox_kwargs: dict[str, Any] = {}
     if sandbox == "docker":
@@ -301,13 +341,18 @@ def run_evolve(
             pi_max_turns=pi_max_turns,
             pi_slot_timeout=pi_slot_timeout,
             swarm_agents=swarm_agents,
+            synthesizer_model=synthesizer_model,
+            select_best=select_best,
+            resolved_eval_sandbox=effective_eval_sandbox,
+            eval_image=eval_image,
+            atespace=atespace,
             verify_cmd=verify_cmd,
             board=board,
             sandbox_llm_base_url=sandbox_llm_base_url,
         )
         oe_eval: Any = str(eval_path)
-        if eval_sandbox in ("docker", "substrate"):
-            kind: EvalSandboxKind = eval_sandbox
+        if effective_eval_sandbox in ("docker", "substrate"):
+            kind: EvalSandboxKind = effective_eval_sandbox
             oe_eval = SandboxedEvaluator(
                 evaluator_path=str(eval_path),
                 backend=kind,
@@ -326,7 +371,9 @@ def run_evolve(
             cleanup=False,
         )
 
-    use_proxy = mode in ("pi", "swarm") and sandbox in ("local", "docker")
+    use_proxy = (mode in ("pi", "swarm") and sandbox in ("local", "docker")) or (
+        max_token_budget is not None
+    )
     bind_host = "0.0.0.0" if sandbox == "docker" else "127.0.0.1"
     probe_cfg = OpenEvolveConfig.from_yaml(cfg_path) if cfg_path is not None else OpenEvolveConfig()
     proxy_upstream = (
@@ -368,7 +415,7 @@ def run_evolve(
         "evaluator": str(eval_path),
         "mode": mode,
         "sandbox": sandbox,
-        "eval_sandbox": eval_sandbox,
+        "eval_sandbox": effective_eval_sandbox,
         "model": oe_cfg.llm.models[0].name if oe_cfg.llm.models else "",
         "iterations": oe_cfg.max_iterations,
         "msgboard": bool(msgboard),
