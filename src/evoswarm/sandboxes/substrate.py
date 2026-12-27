@@ -238,7 +238,7 @@ class SubstrateSandbox:
         if not self.board_advertise_host:
             return url
         parts = urlsplit(url)
-        if parts.hostname in ("127.0.0.1", "localhost"):
+        if parts.hostname in ("127.0.0.1", "localhost", "0.0.0.0"):
             netloc = (
                 f"{self.board_advertise_host}:{parts.port}"
                 if parts.port
