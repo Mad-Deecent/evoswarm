@@ -9,6 +9,8 @@ It does **not** invent a new swarm schema or reimplement OpenEvolve:
 > [!WARNING]
 > **Upstream stability:** `evoswarm` pins git commits of **[huggingface/legion](https://github.com/huggingface/legion)** (`0a195b7c`) and **[openevolve](https://github.com/algorithmicsuperintelligence/openevolve)** (`d3061981`). Both — especially Legion — are fast-moving, pre-1.0 projects whose config schemas and internal APIs change frequently. Expect breaking changes in this repo as upstream evolves.
 
+![EvoSwarm Architecture](docs/assets/architecture.svg)
+
 ## Getting Started
 
 **Prerequisites:** Python 3.12+, [`uv`](https://docs.astral.sh/uv/), Docker Desktop (for `--sandbox docker` and Legion swarms), and either a local OpenAI-compatible model server or an API key.
@@ -140,6 +142,19 @@ Example MCP client config (Claude Code, Cursor, Codex, Antigravity):
 | `substrate` | Large-scale gVisor sandboxes with actor JWTs | Set `EVOSWARM_ATESPACE` and `EVOSWARM_ACTOR_ROUTER_HOST` |
 
 `evoswarm evolve --sandbox substrate` works standalone out of the box. Using `environment.backend: substrate` inside `legion launch` currently requires the `Mad-Deecent/legion` fork (`feat/substrate-environment`) until upstream Legion adds third-party environment entry points.
+
+## Early Empirical Results
+
+Preliminary single-seed, target-budget (`150k` tokens/arm) ablation using `SmolSwarm-9B` (`--no-thinking`) on pinned upstream OpenEvolve tasks (`circle_packing` and `function_minimization`):
+
+![Heterogeneous Synthesis and Competitive Selection](docs/assets/swarm-selection.svg)
+
+![5-Arm Circle Packing Ablation Results](docs/assets/ablation-results.svg)
+
+- **Collective intelligence is not automatically better than independent sampling.** On `circle_packing`, `Best-of-3` (`0.7086` at `160k` tokens) beat same-model `swarm` (`0.5719` at `481k` tokens) and narrowly edged out `swarm + stronger synthesizer` (`0.7042` at `179k` tokens) — though `swarm + stronger synth` finished **2.5× faster** (`5.4 min` vs `13.5 min`) and reached `0.7042` on iteration 1 (`94k` tokens).
+- **Stronger synthesis beats same-model synthesis.** Swapping in `Qwen4-35B-A3B` strictly for synthesis jumped `circle_packing` from `0.5719` to **`0.7042` (+23.1%)** — turning weak iter-1 specialists (`0.14` / `0.39` / `0.00`) into **`+81.5%`** over the best individual.
+- **Competitive verification (`--select-best`) matters.** Across 11 real swarm iterations, synthesis beat the best individual **`7/11` (`63.6%`)** times; `--select-best` caught and saved the other **`4/11`** iterations where merging regressed. All 4 swarm runs stored **`0` zero-score DB entries** with **`0` fallbacks**.
+- **What's not yet proven:** These are single-seed target-budget runs (island prefetching drained extra iterations past `150k` on `pi` and same-model `swarm`), and the strong-model-alone control (no specialists) + multi-seed strict-budget runs are still pending.
 
 ## Upstream Benchmarks
 

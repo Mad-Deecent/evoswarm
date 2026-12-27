@@ -89,6 +89,18 @@ def test_compose_yaml_and_dockerfile_are_valid() -> None:
     assert "@earendil-works/pi-coding-agent" in dockerfile
 
 
+def test_docs_svg_assets_are_valid_and_script_free() -> None:
+    import xml.etree.ElementTree as ET
+
+    assets_dir = Path(__file__).resolve().parents[1] / "docs" / "assets"
+    for name in ("architecture.svg", "swarm-selection.svg", "ablation-results.svg"):
+        path = assets_dir / name
+        assert path.exists(), f"missing {path}"
+        raw = path.read_text(encoding="utf-8")
+        assert "<script" not in raw.lower(), f"unexpected <script> in {name}"
+        ET.fromstring(raw)
+
+
 def test_host_llm_proxy_atomic_budget_blocks_concurrent_overrun() -> None:
     import time
     from concurrent.futures import ThreadPoolExecutor
