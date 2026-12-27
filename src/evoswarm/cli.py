@@ -23,6 +23,7 @@ from evoswarm.sandboxes import (
     DEFAULT_ATESPACE,
     DEFAULT_TEMPLATE,
     SandboxKind,
+    sweep_substrate_actors,
 )
 
 app = typer.Typer(
@@ -31,7 +32,11 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 swarm_app = typer.Typer(help="Validate and run 1:1 Legion spec.yaml files.", no_args_is_help=True)
+sandbox_app = typer.Typer(
+    help="Manage sandbox lifecycle and garbage collection.", no_args_is_help=True
+)
 app.add_typer(swarm_app, name="swarm")
+app.add_typer(sandbox_app, name="sandbox")
 
 _QUICKSTART_INITIAL = """\
 # EVOLVE-BLOCK-START
@@ -232,6 +237,9 @@ def evolve_cmd(
     max_token_budget: Annotated[
         int | None, typer.Option(help="Optional hard token cap enforced by the host LLM proxy")
     ] = None,
+    run_id: Annotated[
+        str, typer.Option(help="Optional run identifier used to scope Substrate actor names")
+    ] = "",
     out_dir: Annotated[Path, typer.Option()] = Path("runs/evolve"),
 ) -> None:
     """Run upstream OpenEvolve on any `initial_program` + `evaluator.py`."""
@@ -261,9 +269,35 @@ def evolve_cmd(
         verify_cmd=verify_cmd,
         msgboard=msgboard,
         max_token_budget=max_token_budget,
+        run_id=run_id,
         out_dir=out_dir,
     )
     typer.echo(json.dumps(summary, indent=2, sort_keys=True))
+
+
+@sandbox_app.command("gc")
+def sandbox_gc_cmd(
+    atespace: Annotated[str, typer.Option(help="Agent Substrate atespace")] = DEFAULT_ATESPACE,
+    prefix: Annotated[
+        str, typer.Option(help="Actor name prefix to sweep (safety guard)")
+    ] = "evoswarm-",
+    max_age_minutes: Annotated[
+        float | None,
+        typer.Option(help="Only delete actors older than this many minutes (default: 30)"),
+    ] = 30.0,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run/--no-dry-run", help="Report matches without deleting")
+    ] = False,
+) -> None:
+    """Reap stale ephemeral `evoswarm-*` Agent Substrate actors left behind by crashed runs."""
+    max_age_s = (max_age_minutes * 60.0) if max_age_minutes is not None else None
+    result = sweep_substrate_actors(
+        atespace=atespace,
+        prefix=prefix,
+        max_age_seconds=max_age_s,
+        dry_run=dry_run,
+    )
+    typer.echo(json.dumps(result, indent=2, sort_keys=True))
 
 
 @app.command("parity-check")

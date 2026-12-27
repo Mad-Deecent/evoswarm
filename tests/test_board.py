@@ -72,3 +72,15 @@ def test_real_msgboard_peer_to_peer_cli_and_pickle(tmp_path: Path) -> None:
         assert ep.post_finding("coord", "note from host")
         assert "[coord] note from host" in ep.read_findings()
         assert ep.stats() == {"messages": 2}
+
+
+def test_msgboard_read_findings_returns_newest_past_50(tmp_path: Path) -> None:
+    pytest.importorskip("msgboard")
+    with EvoSwarmBoard(tmp_path / "board-tail") as ep:
+        for i in range(1, 61):
+            assert ep.post_finding("agent", f"finding-{i}")
+        digest = ep.read_findings(limit=5)
+        for idx in range(56, 61):
+            assert f"finding-{idx}" in digest
+        assert "finding-10\n" not in digest
+        assert ep.stats() == {"messages": 60}

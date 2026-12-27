@@ -14,6 +14,8 @@ from evoswarm.sandboxes.substrate import (
     SubstrateSandbox,
     actor_name_for_session,
     build_router_egress_policy,
+    run_prefix,
+    sweep_substrate_actors,
 )
 
 SandboxKind = Literal["local", "docker", "substrate"]
@@ -45,6 +47,8 @@ def make_sandbox(
             template=str(kwargs.get("template") or DEFAULT_TEMPLATE),
             actor_router_host=str(kwargs.get("actor_router_host") or DEFAULT_ACTOR_ROUTER_HOST),
             workdir=str(kwargs.get("workdir") or "/workspace"),
+            run_id=str(kwargs.get("run_id") or ""),
+            deterministic=bool(kwargs.get("deterministic", False)),
         )
     raise ValueError(f"Unsupported sandbox backend: {backend!r}")
 
@@ -63,5 +67,7 @@ __all__ = [
     "actor_name_for_session",
     "build_router_egress_policy",
     "make_sandbox",
+    "run_prefix",
+    "sweep_substrate_actors",
     "write_file_command",
 ]

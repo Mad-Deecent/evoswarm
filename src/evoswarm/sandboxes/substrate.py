@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -43,12 +44,106 @@ def _ate_prefix(ate_bin: str, context: str) -> list[str]:
     return [ate_bin, f"--context={context}"] if context else [ate_bin]
 
 
-def actor_name_for_session(session_id: str) -> str:
-    """RFC-1123 lowercase actor name (<= 48 chars) derived from a session ID."""
-    slug = re.sub(r"[^a-z0-9-]+", "-", session_id.lower()).strip("-")[:26] or "sandbox"
-    digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:8]
-    nonce = uuid.uuid4().hex[:6]
-    return f"evoswarm-{slug}-{digest}-{nonce}"[:48].rstrip("-")
+def run_prefix(run_id: str) -> str:
+    """Return the RFC-1123 actor-name prefix scoped to `run_id`."""
+    slug = re.sub(r"[^a-z0-9-]+", "-", (run_id or "").lower()).strip("-")[:12]
+    return f"evoswarm-{slug}-" if slug else "evoswarm-"
+
+
+def actor_name_for_session(
+    session_id: str,
+    *,
+    run_id: str = "",
+    deterministic: bool = False,
+) -> str:
+    """RFC-1123 lowercase actor name (<= 48 chars) derived from run + session ID."""
+    prefix = run_prefix(run_id)
+    digest = hashlib.sha256(f"{run_id}:{session_id}".encode()).hexdigest()[:8]
+    nonce = "" if deterministic else f"-{uuid.uuid4().hex[:6]}"
+    max_slug = max(4, 48 - len(prefix) - 1 - len(digest) - len(nonce))
+    slug = re.sub(r"[^a-z0-9-]+", "-", session_id.lower()).strip("-")[:max_slug] or "sb"
+    return f"{prefix}{slug}-{digest}{nonce}"[:48].rstrip("-")
+
+
+def parse_rfc3339(ts: str) -> datetime:
+    """Parse an RFC-3339 timestamp (truncating nanoseconds to microseconds)."""
+    raw = (ts or "").strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    raw = re.sub(r"(\.\d{6})\d+", r"\1", raw)
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt
+
+
+def sweep_substrate_actors(
+    *,
+    atespace: str = DEFAULT_ATESPACE,
+    prefix: str = "evoswarm-",
+    max_age_seconds: float | None = None,
+    dry_run: bool = False,
+    ate_bin: str | None = None,
+    context: str | None = None,
+) -> dict[str, Any]:
+    """List and tear down Substrate actors matching `prefix` (optionally older than `max_age_seconds`)."""
+    clean_prefix = (prefix or "").strip()
+    if not clean_prefix:
+        raise ValueError("prefix must be non-empty")
+    resolved_bin = ate_bin or _default_ate_bin()
+    resolved_ctx = os.environ.get("SUBSTRATE_KUBE_CONTEXT", "") if context is None else context
+    base = _ate_prefix(resolved_bin, resolved_ctx)
+
+    listed = subprocess.run(
+        [*base, "get", "actors", "-a", atespace, "-o", "json"],
+        capture_output=True,
+        text=True,
+        timeout=60.0,
+        check=False,
+    )
+    if listed.returncode != 0:
+        detail = (listed.stderr or listed.stdout).strip()
+        raise RuntimeError(f"kubectl-ate get actors failed (rc={listed.returncode}): {detail}")
+
+    data = json.loads(listed.stdout or "{}")
+    actors = data.get("actors") or []
+    now = datetime.now(UTC)
+    matched: list[str] = []
+    for entry in actors:
+        meta = entry.get("metadata") or {}
+        name = str(meta.get("name") or "")
+        if not name.startswith(clean_prefix):
+            continue
+        if max_age_seconds is not None:
+            ts = str(meta.get("createTime") or meta.get("updateTime") or "")
+            if not ts:
+                continue
+            try:
+                age_s = (now - parse_rfc3339(ts)).total_seconds()
+            except ValueError:
+                continue
+            if age_s < max_age_seconds:
+                continue
+        matched.append(name)
+
+    deleted: list[str] = []
+    if not dry_run:
+        for name in matched:
+            for args in (
+                ("suspend", "actor", name, "-a", atespace, "--mode=sync"),
+                ("delete", "egress-policy", name, "-a", atespace),
+                ("delete", "actor", name, "-a", atespace),
+            ):
+                subprocess.run([*base, *args], capture_output=True, text=True, timeout=60.0, check=False)
+            deleted.append(name)
+
+    return {
+        "atespace": atespace,
+        "prefix": clean_prefix,
+        "dry_run": dry_run,
+        "matched": matched,
+        "deleted": deleted,
+    }
 
 
 def build_router_egress_policy(
@@ -97,6 +192,8 @@ class SubstrateSandbox:
         template: str = DEFAULT_TEMPLATE,
         actor_router_host: str = DEFAULT_ACTOR_ROUTER_HOST,
         workdir: str = "/workspace",
+        run_id: str = "",
+        deterministic: bool = False,
         ate_bin: str | None = None,
         context: str | None = None,
     ) -> None:
@@ -105,6 +202,8 @@ class SubstrateSandbox:
         self.template = template or DEFAULT_TEMPLATE
         self.actor_router_host = actor_router_host
         self.workdir = workdir
+        self.run_id = run_id
+        self.deterministic = bool(deterministic)
         self._ate_bin = ate_bin or _default_ate_bin()
         self._context = (
             os.environ.get("SUBSTRATE_KUBE_CONTEXT", "") if context is None else context
@@ -168,9 +267,20 @@ class SubstrateSandbox:
         self, actor_name: str, policy: dict[str, Any]
     ) -> tuple[subprocess.Popen[bytes], int, float]:
         t0 = time.monotonic()
-        self._run_ate(
-            "create", "actor", actor_name, "-a", self.atespace, f"--template={self.template}"
-        )
+        create_args = ("create", "actor", actor_name, "-a", self.atespace, f"--template={self.template}")
+        res = self._run_ate(*create_args, check=False)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            if "already exists" in detail.lower():
+                # Idempotent recreate: clean up stale actor/policy from a crashed run and retry once.
+                self._run_ate("suspend", "actor", actor_name, "-a", self.atespace, "--mode=sync", check=False)
+                self._run_ate("delete", "egress-policy", actor_name, "-a", self.atespace, check=False)
+                self._run_ate("delete", "actor", actor_name, "-a", self.atespace, check=False)
+                self._run_ate(*create_args)
+            else:
+                raise RuntimeError(
+                    f"kubectl-ate {' '.join(create_args)} failed (rc={res.returncode}): {detail}"
+                )
         self._actor_created = True
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
             json.dump(policy, tf)
@@ -212,7 +322,9 @@ class SubstrateSandbox:
             self._actor_created = False
 
     async def start(self) -> None:
-        actor_name = actor_name_for_session(self.session_id)
+        actor_name = actor_name_for_session(
+            self.session_id, run_id=self.run_id, deterministic=self.deterministic
+        )
         self._actor_name = actor_name
         policy = build_router_egress_policy(self.actor_router_host)
         try:

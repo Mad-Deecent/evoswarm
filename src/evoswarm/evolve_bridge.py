@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,7 +27,11 @@ from evoswarm.sandboxes import (
     DEFAULT_ATESPACE,
     DEFAULT_TEMPLATE,
     SandboxKind,
+    run_prefix,
+    sweep_substrate_actors,
 )
+
+logger = logging.getLogger(__name__)
 
 EvolveMode = Literal["vllm", "pi", "swarm"]
 EvalSandboxMode = Literal["auto", "none", "docker", "substrate"]
@@ -302,6 +308,7 @@ def run_evolve(
     verify_cmd: str = "",
     msgboard: bool = False,
     max_token_budget: int | None = None,
+    run_id: str = "",
     out_dir: Path | str = "runs/evolve",
 ) -> dict[str, Any]:
     """Run upstream OpenEvolve on any user `initial_program` + `evaluator.py`."""
@@ -311,6 +318,7 @@ def run_evolve(
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     effective_eval_sandbox = resolve_eval_sandbox(sandbox, eval_sandbox)
+    resolved_run_id = run_id.strip() or uuid.uuid4().hex[:8]
 
     sandbox_kwargs: dict[str, Any] = {}
     if sandbox == "docker":
@@ -320,6 +328,7 @@ def run_evolve(
             "atespace": atespace,
             "template": sandbox_template,
             "actor_router_host": actor_router_host,
+            "run_id": resolved_run_id,
         }
 
     def _run_with_services(
@@ -387,6 +396,16 @@ def run_evolve(
     proxy_stats: dict[str, int] | None = None
     t0 = time.monotonic()
     with contextlib.ExitStack() as stack:
+        if sandbox == "substrate":
+            def _sweep_run() -> None:
+                try:
+                    sweep_substrate_actors(
+                        atespace=atespace, prefix=run_prefix(resolved_run_id)
+                    )
+                except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+                    logger.debug("substrate cleanup sweep failed: %s", exc)
+
+            stack.callback(_sweep_run)
         endpoint: BoardEndpoint | None = None
         if msgboard:
             endpoint = stack.enter_context(EvoSwarmBoard(out_path / "msgboard", host=bind_host))

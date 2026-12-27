@@ -28,6 +28,7 @@ from evoswarm.legion_bridge import (
     recommend_legion_spec,
 )
 from evoswarm.legion_bridge import validate_legion_spec as _validate_legion_spec
+from evoswarm.sandboxes import DEFAULT_ATESPACE, run_prefix, sweep_substrate_actors
 
 DEFAULT_REGISTRY_DIR = Path("runs") / ".evoswarm_runs"
 
@@ -184,6 +185,7 @@ def build_mcp_server(registry_dir: Path | str | None = None) -> Any:
         kind: str,
         out_dir: str,
         cmd: list[str],
+        extra_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         log_path = reg_dir / f"{run_id}.log"
         log_file = log_path.open("wb")
@@ -209,6 +211,7 @@ def build_mcp_server(registry_dir: Path | str | None = None) -> Any:
             "returncode": None,
             "summary": {},
             "error": "",
+            **(extra_meta or {}),
         }
         live_procs[run_id] = proc
         _save_record(reg_dir, rec)
@@ -291,6 +294,7 @@ def build_mcp_server(registry_dir: Path | str | None = None) -> Any:
         synthesizer_model: str = "",
         max_token_budget: int | None = None,
         msgboard: bool = False,
+        atespace: str = DEFAULT_ATESPACE,
         out_dir: str = "",
     ) -> str:
         """Launch an OpenEvolve run as a managed subprocess and return its `run_id`."""
@@ -309,10 +313,14 @@ def build_mcp_server(registry_dir: Path | str | None = None) -> Any:
             sandbox,
             "--eval-sandbox",
             eval_sandbox,
+            "--atespace",
+            atespace,
             "--iterations",
             str(iterations),
             "--swarm-agents",
             str(swarm_agents),
+            "--run-id",
+            run_id,
             "--out-dir",
             target_out,
         ]
@@ -329,6 +337,7 @@ def build_mcp_server(registry_dir: Path | str | None = None) -> Any:
             kind="evolve",
             out_dir=target_out,
             cmd=cmd,
+            extra_meta={"sandbox": sandbox, "atespace": atespace},
         )
         return json.dumps(
             {
@@ -377,6 +386,13 @@ def build_mcp_server(registry_dir: Path | str | None = None) -> Any:
             rec["status"] = "cancelled"
             rec["finished_at"] = _utc_now()
             _save_record(reg_dir, rec)
+        if rec.get("sandbox") == "substrate":
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    sweep_substrate_actors,
+                    atespace=str(rec.get("atespace") or DEFAULT_ATESPACE),
+                    prefix=run_prefix(run_id),
+                )
         return json.dumps(
             {
                 "run_id": run_id,

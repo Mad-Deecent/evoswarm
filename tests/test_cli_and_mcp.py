@@ -202,3 +202,28 @@ async def test_mcp_persistence_and_real_stop_run(tmp_path: Path) -> None:
             import signal
 
             os.killpg(pid, signal.SIGKILL)
+
+
+def test_cli_sandbox_gc_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_sweep(**kwargs: object) -> dict[str, object]:
+        captured.update(kwargs)
+        return {
+            "atespace": kwargs["atespace"],
+            "prefix": kwargs["prefix"],
+            "dry_run": kwargs["dry_run"],
+            "matched": ["evoswarm-old-1"],
+            "deleted": [],
+        }
+
+    monkeypatch.setattr("evoswarm.cli.sweep_substrate_actors", _fake_sweep)
+    res = runner.invoke(
+        app,
+        ["sandbox", "gc", "--atespace", "demo", "--max-age-minutes", "15", "--dry-run"],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["matched"] == ["evoswarm-old-1"]
+    assert captured["max_age_seconds"] == 900.0
+    assert captured["dry_run"] is True

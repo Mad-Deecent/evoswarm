@@ -203,6 +203,7 @@ class SwarmLLM(LLMInterface):
         oe_context: str,
         effective_verify: str,
         has_live_board: bool,
+        board_digest: str = "",
     ) -> SandboxRunResult | None:
         prompt = build_agent_task_prompt(
             role_instruction=role_template.format(program=self.program_filename),
@@ -211,6 +212,7 @@ class SwarmLLM(LLMInterface):
             max_turns=self.max_turns,
             verify_cmd=effective_verify,
             has_live_board=has_live_board,
+            board_digest=board_digest,
         )
         try:
             return await run_pi_sandbox_once(
@@ -244,10 +246,7 @@ class SwarmLLM(LLMInterface):
         del kwargs
         user_text = "\n\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
         combined = f"{system_message}\n\n{user_text}".strip()
-        if self.board is not None:
-            digest = self.board.read_findings()
-            if digest:
-                combined = f"{combined}\n\n## Shared Msgboard — Recent Notes\n{digest}"
+        board_digest = self.board.read_findings() if self.board is not None else ""
 
         start_code = extract_parent_code(user_text, self.seed_code)
         effective_verify = self.verify_cmd
@@ -268,6 +267,7 @@ class SwarmLLM(LLMInterface):
                     combined,
                     effective_verify,
                     has_live_board,
+                    board_digest=board_digest,
                 )
                 for role_name, role_tmpl in picked_roles
             )

@@ -80,3 +80,64 @@ def test_substrate_helpers_and_factory() -> None:
     assert isinstance(make_sandbox("local", "s1"), LocalSandbox)
     assert isinstance(make_sandbox("docker", "s2"), DockerSandbox)
     assert isinstance(make_sandbox("substrate", "s3"), SubstrateSandbox)
+
+
+def test_substrate_run_scoped_naming_and_gc(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import subprocess
+    from datetime import UTC, datetime, timedelta
+
+    from evoswarm.sandboxes.substrate import (
+        parse_rfc3339,
+        run_prefix,
+        sweep_substrate_actors,
+    )
+
+    assert run_prefix("Run_42") == "evoswarm-run-42-"
+    a1 = actor_name_for_session("slot-1", run_id="Run_42", deterministic=True)
+    a2 = actor_name_for_session("slot-1", run_id="Run_42", deterministic=True)
+    assert a1 == a2
+    assert a1.startswith("evoswarm-run-42-")
+    assert len(a1) <= 48
+
+    dt = parse_rfc3339("2026-12-26T06:48:40.900208952Z")
+    assert dt.year == 2026 and dt.microsecond == 900208
+
+    now = datetime.now(UTC)
+    old_ts = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+    fresh_ts = (now - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+    actors_json = json.dumps(
+        {
+            "actors": [
+                {"metadata": {"name": "steady-actor", "createTime": old_ts}},
+                {"metadata": {"name": "evoswarm-old-slot-1", "createTime": old_ts}},
+                {"metadata": {"name": "evoswarm-fresh-slot-2", "createTime": fresh_ts}},
+            ]
+        }
+    )
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if "get" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=actors_json, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    dry = sweep_substrate_actors(
+        atespace="demo", prefix="evoswarm-", max_age_seconds=1800, dry_run=True
+    )
+    assert dry["matched"] == ["evoswarm-old-slot-1"]
+    assert dry["deleted"] == []
+    assert len(calls) == 1
+
+    real = sweep_substrate_actors(
+        atespace="demo", prefix="evoswarm-", max_age_seconds=1800, dry_run=False
+    )
+    assert real["deleted"] == ["evoswarm-old-slot-1"]
+    flat = [" ".join(c) for c in calls]
+    assert any("delete actor evoswarm-old-slot-1" in s for s in flat)
+    assert not any("steady-actor" in s for s in flat)
+    assert not any("evoswarm-fresh-slot-2" in s for s in flat)

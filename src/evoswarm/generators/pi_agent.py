@@ -269,6 +269,7 @@ def build_agent_task_prompt(
     max_turns: int,
     verify_cmd: str = "",
     has_live_board: bool = False,
+    board_digest: str = "",
 ) -> str:
     """Concise language-agnostic task prompt for a Pi coding agent."""
     verify_line = (
@@ -284,6 +285,11 @@ def build_agent_task_prompt(
         if has_live_board
         else ""
     )
+    digest_section = (
+        f"\n## Shared Msgboard — Recent Notes\n{board_digest.strip()}\n"
+        if board_digest.strip()
+        else ""
+    )
     return (
         f"{role_instruction}\n\n"
         f"Budget: You have at most {max_turns} turns.\n"
@@ -295,7 +301,8 @@ def build_agent_task_prompt(
         "4. After every verified improvement, write a short note to `note.txt`:\n"
         "HYPOTHESIS: <one concise sentence (<=25 words)>\n"
         "CHANGE: <one concise sentence (<=25 words)>\n"
-        f"{board_line}\n"
+        f"{board_line}"
+        f"{digest_section}\n"
         f"Context:\n{oe_context[:2500]}"
     )
 
@@ -508,10 +515,7 @@ class PiAgentLLM(LLMInterface):
         del kwargs
         user_text = "\n\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
         combined = f"{system_message}\n\n{user_text}".strip()
-        if self.board is not None:
-            digest = self.board.read_findings()
-            if digest:
-                combined = f"{combined}\n\n## Shared Msgboard — Recent Notes\n{digest}"
+        board_digest = self.board.read_findings() if self.board is not None else ""
 
         start_code = extract_parent_code(user_text, self.seed_code)
         effective_verify = self.verify_cmd
@@ -526,6 +530,7 @@ class PiAgentLLM(LLMInterface):
             max_turns=self.max_turns,
             verify_cmd=effective_verify,
             has_live_board=has_live_board,
+            board_digest=board_digest,
         )
         session_id = f"pi-{uuid.uuid4().hex[:10]}"
         res = await run_pi_sandbox_once(

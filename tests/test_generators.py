@@ -171,6 +171,18 @@ def test_pi_helpers_language_agnostic() -> None:
     assert "fn sort" in extract_parent_code("```rust\nfn sort() {\n}\n```", "")
     assert "HYPOTHESIS:" in parse_terse_note("HYPOTHESIS: try heap\nCHANGE: swapped loop")
 
+    from evoswarm.generators.pi_agent import build_agent_task_prompt
+
+    prompt = build_agent_task_prompt(
+        role_instruction="Role: REFINER.",
+        program_path="sol.py",
+        oe_context="x" * 5000,
+        max_turns=6,
+        board_digest="- [critic] avoid NaN on boundary",
+    )
+    assert "## Shared Msgboard — Recent Notes" in prompt
+    assert "- [critic] avoid NaN on boundary" in prompt
+
 
 @pytest.mark.asyncio
 async def test_pi_fallback_and_swarm_peer_board_injection() -> None:

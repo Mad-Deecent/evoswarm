@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from argparse import Namespace
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -173,19 +174,39 @@ class BoardEndpoint:
             logger.debug("msgboard post_finding failed: %s", exc)
             return False
 
-    def read_messages(self, limit: int = 20) -> list[dict[str, Any]]:
-        """Read recent messages from the shared channel."""
+    def _fetch_tail(
+        self, limit: int, *, page_size: int = 100, max_pages: int = 50
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Paginate forward from `after=0` and return `(newest_messages, total_count)`."""
+        tail: deque[dict[str, Any]] = deque(maxlen=max(0, int(limit)))
+        cursor = 0
+        total = 0
         try:
             with self._client() as client:
-                page = client.read(self.general_channel_id, after=0, limit=limit)
-            return list(page.get("messages") or [])
+                for _ in range(max_pages):
+                    page = client.read(self.general_channel_id, after=cursor, limit=page_size)
+                    msgs = list(page.get("messages") or [])
+                    if not msgs:
+                        break
+                    total += len(msgs)
+                    tail.extend(msgs)
+                    next_cursor = max(int(m.get("seq", cursor)) for m in msgs)
+                    if next_cursor <= cursor or len(msgs) < page_size:
+                        break
+                    cursor = next_cursor
+            return list(tail), total
         except Exception as exc:  # noqa: BLE001
             logger.debug("msgboard read_messages failed: %s", exc)
-            return []
+            return [], 0
+
+    def read_messages(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Read the newest `limit` messages from the shared channel."""
+        msgs, _ = self._fetch_tail(limit)
+        return msgs
 
     def read_findings(self, limit: int = 8, max_chars: int = 1200) -> str:
-        """Return deduplicated recent messages as compact bullet lines."""
-        messages = self.read_messages(limit=50)
+        """Return deduplicated newest messages as compact bullet lines."""
+        messages = self.read_messages(limit=max(50, limit * 4))
         seen: set[str] = set()
         picked: list[str] = []
         for msg in reversed(messages):
@@ -210,8 +231,9 @@ class BoardEndpoint:
         return "\n".join(lines)
 
     def stats(self) -> dict[str, int]:
-        """Return message count for summary reporting."""
-        return {"messages": len(self.read_messages(limit=200))}
+        """Return total message count for summary reporting."""
+        _, total = self._fetch_tail(0)
+        return {"messages": total}
 
 
 class EvoSwarmBoard:
