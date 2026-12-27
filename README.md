@@ -178,7 +178,17 @@ Preliminary single-seed, target-budget (`150k` tokens/arm) ablation using `SmolS
   - `H1` (`no-board`): **`0.5696 ± 0.0433`** (`+0.0751 ± 0.0189 Δ/100k`, `265k` tok, `357s`)
   - `H2` (`live-board`): **`0.5329 ± 0.1115`** (`+0.0629 ± 0.0502 Δ/100k`, `271k` tok, `389s`, posts `[3, 0, 2]`)
   - At `max_turns=8`, `--select-best` kept an individual specialist on **`10/12` (`83.3%`)** iterations (`synthesis` won only `2/12`), confirming the earlier single-run `0.9168` spike was high variance.
-- **Bottom line:** Single-file evolutionary optimization rewards **stronger single-shot models** (`Qwen4` `0.9271`, `+0.3705 Δ/100k`) over small-model swarms by ~**5–6×** in token efficiency. Save multi-agent swarms + live `msgboard` for **longer-horizon, multi-subtask problems** where specialists decompose distinct components — and always keep `--select-best` on.
+- **Heterogeneous specialist routing (`Arm H-mix`, `circle_packing`, `num_islands=1`):** Assigning `refiner=Qwen4-35B-A3B` while keeping `explorer`/`critic=SmolSwarm-9B` and `synthesizer=Qwen4-35B-A3B` scored **`0.6783`** (`+0.1013 Δ/100k`, `270s`, `302.5k` tok) — beating `3× SmolSwarm-9B` (`0.5992`), but still trailing single-shot `Qwen4-35B-A3B` (`0.9271`, `+0.3705 Δ/100k`).
+- **Multi-domain upstream battery (`100k` target budget, `num_islands=1`, isolated evaluator, `--no-thinking`):**
+
+| Task | `SmolSwarm-9B` `vllm` | `swarm + Qwen4` synth | `Qwen4-35B-A3B` `vllm` | Key finding |
+| --- | :---: | :---: | :---: | --- |
+| `k_module_problem` (combinatorial) | `1.0000` (`46.7k` tok) | `1.0000` (`189.8k` tok) | **`1.0000` (`24.8k` tok, `+4.03 Δ/100k`, `58s`)** | All solved; `Qwen4` won efficiency |
+| `kissing_number` (11D geometry) | **`0.3710` (`220` pts, `53.1k` tok, `+0.69 Δ/100k`)** | `0.0371` (`22` pts, `313s`) | `0.0034` (`2` pts, `70.7k` tok) | **`SmolSwarm-9B` won cleanly**; `Qwen4` generated slow search loops that timed out |
+| `heilbronn_triangle` (2D geometry) | `0.0000` (`60.6k` tok) | `0.0000` (`220.7k` tok) | `0.0230`* (`101.4k` tok, `229s`) | Only `Qwen4` broke `0.0` (borderline timeout) |
+
+*\*Verified locally: `kissing_number` winners passed cleanly (`220` pts in `0.08s`; `22` pts in `<1 ms`), while `heilbronn_triangle` / `Qwen4` timed out at `60s` on independent local verification.*
+- **Bottom line:** Single-file evolutionary optimization rewards **different models on different problem shapes** (`Qwen4-35B-A3B` on `circle_packing` & `k_module_problem`, `SmolSwarm-9B` on `kissing_number` where fast valid constructions beat slow search loops). Save multi-agent swarms + live `msgboard` for **longer-horizon, multi-subtask problems** where specialists decompose distinct components — and always keep `--select-best` on.
 
 ## Upstream Benchmarks
 

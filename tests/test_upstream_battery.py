@@ -29,7 +29,9 @@ def test_upstream_catalog_coverage_and_pure_numpy_filter() -> None:
     pure = ub.filter_items("openevolve", pure_numpy=True)
     assert "k_module_problem" in pure
     assert "alphaevolve_math_problems/heilbronn_triangle" in pure
-    assert "alphaevolve_math_problems/third_autocorr_ineq" in pure
+    assert "alphaevolve_math_problems/kissing_number" in pure
+    assert "alphaevolve_math_problems/circle_packing_rect" in pure
+    assert "alphaevolve_math_problems/third_autocorr_ineq" not in pure
     assert "rust_adaptive_sort" not in pure
     assert "signal_processing" not in pure
     assert "algotune/lu_factorization" not in pure

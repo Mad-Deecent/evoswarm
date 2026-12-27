@@ -19,6 +19,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -94,7 +96,7 @@ CATALOG: dict[str, dict[str, Any]] = {
             },
             "alphaevolve_math_problems/third_autocorr_ineq": {
                 "domain": "harmonic-analysis",
-                "deps": ["numpy"],
+                "deps": ["numpy", "jax", "optax"],
                 "program": "initial_program.py",
                 "evaluator": "evaluator.py",
                 "config": "config.yaml",
@@ -189,11 +191,30 @@ def _github_headers(token: str) -> dict[str, str]:
     return headers
 
 
+def _urlopen_with_retry(
+    req: urllib.request.Request, *, timeout: float, retries: int = 3
+) -> bytes:
+    """Read URL bytes with short backoff on transient 429/5xx or network errors."""
+    retry_statuses = {429, 500, 502, 503, 504}
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in retry_statuses or attempt == retries:
+                raise
+            time.sleep(float(2**attempt))
+        except urllib.error.URLError:
+            if attempt == retries:
+                raise
+            time.sleep(float(2**attempt))
+    raise RuntimeError("unreachable")
+
+
 def _fetch_dir(repo: str, ref: str, remote_path: str, dest: Path, *, token: str = "") -> None:
     url = f"https://api.github.com/repos/{repo}/contents/{remote_path}?ref={ref}"
     req = urllib.request.Request(url, headers=_github_headers(token))
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        entries = json.loads(resp.read().decode("utf-8"))
+    entries = json.loads(_urlopen_with_retry(req, timeout=30).decode("utf-8"))
     dest.mkdir(parents=True, exist_ok=True)
     for entry in entries:
         target = dest / entry["name"]
@@ -201,8 +222,7 @@ def _fetch_dir(repo: str, ref: str, remote_path: str, dest: Path, *, token: str 
             _fetch_dir(repo, ref, entry["path"], target, token=token)
         elif entry["type"] == "file" and entry.get("download_url"):
             f_req = urllib.request.Request(entry["download_url"], headers=_github_headers(token))
-            with urllib.request.urlopen(f_req, timeout=60) as f:
-                target.write_bytes(f.read())
+            target.write_bytes(_urlopen_with_retry(f_req, timeout=60))
             print(f"fetched {target}")
 
 
