@@ -1,0 +1,389 @@
+"""OpenEvolve bolt-on: runs any standard `initial_program + evaluator.py + config.yaml`."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any, Literal
+
+from openevolve.api import run_evolution
+from openevolve.config import Config as OpenEvolveConfig
+from openevolve.config import LLMModelConfig
+
+from evoswarm.board import BoardEndpoint, EvoSwarmBoard
+from evoswarm.evaluators.sandboxed import EvalSandboxKind, SandboxedEvaluator
+from evoswarm.generators.pi_agent import PiAgentFactory
+from evoswarm.generators.swarm import SwarmFactory
+from evoswarm.generators.vllm_openai import VLLMOpenAIFactory
+from evoswarm.proxy import HostLLMProxy
+from evoswarm.sandboxes import (
+    DEFAULT_ACTOR_ROUTER_HOST,
+    DEFAULT_ATESPACE,
+    DEFAULT_TEMPLATE,
+    SandboxKind,
+)
+
+EvolveMode = Literal["vllm", "pi", "swarm"]
+EvalSandboxMode = Literal["none", "docker", "substrate"]
+
+_LOG_TOKEN_RE = re.compile(
+    r"Total LLM Token Usage \((\d+) calls\): "
+    r"total_tokens=(\d+) \(prompt_tokens=(\d+), completion_tokens=(\d+)\)"
+)
+
+
+def _checkpoint_sort_key(path: Path) -> tuple[int, str]:
+    suffix = path.name.rsplit("_", 1)[-1]
+    return (int(suffix), path.name) if suffix.isdigit() else (-1, path.name)
+
+
+def _decode_artifacts(best_program: Any) -> dict[str, str]:
+    if best_program is None:
+        return {}
+    raw = getattr(best_program, "artifacts_json", None)
+    parsed: Any = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): str(v)[:1000] for k, v in parsed.items()}
+
+
+def extract_usage_totals(output_dir: Path) -> dict[str, int]:
+    """Read end-of-run token totals from OpenEvolve's log, falling back to latest checkpoint."""
+    ckpts = sorted(output_dir.glob("checkpoints/checkpoint_*"), key=_checkpoint_sort_key)
+    programs = 0
+    meta_path: Path | None = None
+    if ckpts:
+        programs_dir = ckpts[-1] / "programs"
+        programs = len(list(programs_dir.glob("*.json"))) if programs_dir.exists() else 0
+        meta_path = ckpts[-1] / "metadata.json"
+
+    logs = sorted(output_dir.glob("logs/openevolve_*.log"))
+    if logs:
+        try:
+            log_text = logs[-1].read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            log_text = ""
+        matches = _LOG_TOKEN_RE.findall(log_text)
+        if matches:
+            _calls, total_s, prompt_s, completion_s = matches[-1]
+            return {
+                "prompt_tokens": int(prompt_s),
+                "completion_tokens": int(completion_s),
+                "total_tokens": int(total_s),
+                "programs": programs,
+            }
+
+    if meta_path is None or not meta_path.exists():
+        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "programs": programs}
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "programs": programs}
+    usage = meta.get("token_usage") or meta.get("total_token_usage") or {}
+    p = int(usage.get("prompt_tokens", 0) or 0)
+    c = int(usage.get("completion_tokens", 0) or 0)
+    t = int(usage.get("total_tokens", p + c) or (p + c))
+    return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": t, "programs": programs}
+
+
+def _make_factory(
+    mode: EvolveMode,
+    *,
+    program_path: Path,
+    evaluator_source: str,
+    sandbox: SandboxKind,
+    sandbox_kwargs: dict[str, Any],
+    enable_thinking: bool | None,
+    max_tokens: int,
+    temperature: float,
+    pi_max_turns: int,
+    pi_slot_timeout: float,
+    swarm_agents: int,
+    verify_cmd: str,
+    board: BoardEndpoint | None,
+    sandbox_llm_base_url: str = "",
+) -> Any:
+    seed_code = program_path.read_text(encoding="utf-8")
+    if mode == "vllm":
+        return VLLMOpenAIFactory(
+            enable_thinking=enable_thinking,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            timeout=120.0,
+            board=board,
+        )
+    if mode == "pi":
+        return PiAgentFactory(
+            program_filename=program_path.name,
+            seed_code=seed_code,
+            sandbox_backend=sandbox,
+            sandbox_kwargs=sandbox_kwargs,
+            verify_cmd=verify_cmd,
+            evaluator_source=evaluator_source,
+            max_tokens=max_tokens,
+            max_turns=pi_max_turns,
+            slot_timeout_s=pi_slot_timeout,
+            enable_thinking=enable_thinking,
+            board=board,
+            sandbox_llm_base_url=sandbox_llm_base_url,
+        )
+    if mode == "swarm":
+        return SwarmFactory(
+            program_filename=program_path.name,
+            seed_code=seed_code,
+            sandbox_backend=sandbox,
+            sandbox_kwargs=sandbox_kwargs,
+            verify_cmd=verify_cmd,
+            evaluator_source=evaluator_source,
+            swarm_agents=swarm_agents,
+            max_tokens=max_tokens,
+            max_turns=min(pi_max_turns, 6),
+            slot_timeout_s=pi_slot_timeout,
+            enable_thinking=enable_thinking,
+            board=board,
+            sandbox_llm_base_url=sandbox_llm_base_url,
+        )
+    raise ValueError(f"Unsupported evolve mode: {mode!r} (choose vllm, pi, or swarm)")
+
+
+def build_openevolve_config(
+    initial_program: Path,
+    evaluator: Path,
+    *,
+    config_path: Path | None = None,
+    mode: EvolveMode = "vllm",
+    sandbox: SandboxKind = "local",
+    sandbox_kwargs: dict[str, Any] | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    enable_thinking: bool | None = None,
+    iterations: int | None = None,
+    parallel_evaluations: int | None = None,
+    pi_max_turns: int = 8,
+    pi_slot_timeout: float = 150.0,
+    swarm_agents: int = 2,
+    verify_cmd: str = "",
+    board: BoardEndpoint | None = None,
+    sandbox_llm_base_url: str = "",
+) -> OpenEvolveConfig:
+    """Load an upstream OpenEvolve `config.yaml` (or defaults) and attach our generator."""
+    oe = (
+        OpenEvolveConfig.from_yaml(config_path)
+        if config_path is not None
+        else OpenEvolveConfig()
+    )
+    if iterations is not None:
+        oe.max_iterations = int(iterations)
+    if parallel_evaluations is not None:
+        oe.evaluator.parallel_evaluations = int(parallel_evaluations)
+
+    resolved_base = (
+        base_url
+        or oe.llm.api_base
+        or os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1")
+    )
+    resolved_key = api_key or oe.llm.api_key or os.environ.get("OPENAI_API_KEY", "EMPTY")
+    oe.llm.api_base = resolved_base
+    oe.llm.api_key = resolved_key
+
+    if not oe.llm.models:
+        oe.llm.models = [
+            LLMModelConfig(
+                name=model or os.environ.get("EVOSWARM_MODEL", "gpt-4o-mini"),
+                api_base=resolved_base,
+                api_key=resolved_key,
+                weight=1.0,
+                temperature=oe.llm.temperature,
+                max_tokens=oe.llm.max_tokens,
+            )
+        ]
+
+    eval_src = evaluator.read_text(encoding="utf-8") if evaluator.exists() else ""
+    for m_cfg in oe.llm.models:
+        if model:
+            m_cfg.name = model
+        if base_url or not m_cfg.api_base:
+            m_cfg.api_base = resolved_base
+        if api_key or not m_cfg.api_key:
+            m_cfg.api_key = resolved_key
+        m_cfg.init_client = _make_factory(  # type: ignore[assignment]
+            mode,
+            program_path=initial_program,
+            evaluator_source=eval_src,
+            sandbox=sandbox,
+            sandbox_kwargs=dict(sandbox_kwargs or {}),
+            enable_thinking=enable_thinking,
+            max_tokens=int(m_cfg.max_tokens or oe.llm.max_tokens or 4096),
+            temperature=float(m_cfg.temperature if m_cfg.temperature is not None else oe.llm.temperature),
+            pi_max_turns=pi_max_turns,
+            pi_slot_timeout=pi_slot_timeout,
+            swarm_agents=swarm_agents,
+            verify_cmd=verify_cmd,
+            board=board,
+        )
+        if mode in ("pi", "swarm"):
+            m_cfg.timeout = max(int(m_cfg.timeout or 0), int(pi_slot_timeout) + 90)
+            oe.evaluator.timeout = max(int(oe.evaluator.timeout or 0), 120)
+
+    return oe
+
+
+def run_evolve(
+    initial_program: Path | str,
+    evaluator: Path | str,
+    *,
+    config_path: Path | str | None = None,
+    mode: EvolveMode = "vllm",
+    sandbox: SandboxKind = "local",
+    eval_sandbox: EvalSandboxMode = "none",
+    docker_image: str = "ghcr.io/mad-deecent/evoswarm-sandbox:latest",
+    eval_image: str = "python:3.12-slim",
+    atespace: str = DEFAULT_ATESPACE,
+    sandbox_template: str = DEFAULT_TEMPLATE,
+    actor_router_host: str = DEFAULT_ACTOR_ROUTER_HOST,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    enable_thinking: bool | None = None,
+    iterations: int | None = None,
+    parallel_evaluations: int | None = None,
+    pi_max_turns: int = 8,
+    pi_slot_timeout: float = 150.0,
+    swarm_agents: int = 2,
+    verify_cmd: str = "",
+    msgboard: bool = False,
+    max_token_budget: int | None = None,
+    out_dir: Path | str = "runs/evolve",
+) -> dict[str, Any]:
+    """Run upstream OpenEvolve on any user `initial_program` + `evaluator.py`."""
+    prog_path = Path(initial_program).resolve()
+    eval_path = Path(evaluator).resolve()
+    cfg_path = Path(config_path).resolve() if config_path else None
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    sandbox_kwargs: dict[str, Any] = {}
+    if sandbox == "docker":
+        sandbox_kwargs = {"image": docker_image}
+    elif sandbox == "substrate":
+        sandbox_kwargs = {
+            "atespace": atespace,
+            "template": sandbox_template,
+            "actor_router_host": actor_router_host,
+        }
+
+    def _run_with_services(
+        board: BoardEndpoint | None, sandbox_llm_base_url: str = ""
+    ) -> Any:
+        oe_cfg = build_openevolve_config(
+            prog_path,
+            eval_path,
+            config_path=cfg_path,
+            mode=mode,
+            sandbox=sandbox,
+            sandbox_kwargs=sandbox_kwargs,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            enable_thinking=enable_thinking,
+            iterations=iterations,
+            parallel_evaluations=parallel_evaluations,
+            pi_max_turns=pi_max_turns,
+            pi_slot_timeout=pi_slot_timeout,
+            swarm_agents=swarm_agents,
+            verify_cmd=verify_cmd,
+            board=board,
+            sandbox_llm_base_url=sandbox_llm_base_url,
+        )
+        oe_eval: Any = str(eval_path)
+        if eval_sandbox in ("docker", "substrate"):
+            kind: EvalSandboxKind = eval_sandbox
+            oe_eval = SandboxedEvaluator(
+                evaluator_path=str(eval_path),
+                backend=kind,
+                program_filename=prog_path.name,
+                image=eval_image,
+                atespace=atespace,
+                timeout_s=float(oe_cfg.evaluator.timeout or 60),
+                feature_dimensions=tuple(oe_cfg.database.feature_dimensions or ()),
+            )
+        return oe_cfg, run_evolution(
+            initial_program=str(prog_path),
+            evaluator=oe_eval,
+            config=oe_cfg,
+            iterations=oe_cfg.max_iterations,
+            output_dir=str(out_path),
+            cleanup=False,
+        )
+
+    use_proxy = mode in ("pi", "swarm") and sandbox in ("local", "docker")
+    bind_host = "0.0.0.0" if sandbox == "docker" else "127.0.0.1"
+    probe_cfg = OpenEvolveConfig.from_yaml(cfg_path) if cfg_path is not None else OpenEvolveConfig()
+    proxy_upstream = (
+        base_url
+        or probe_cfg.llm.api_base
+        or os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1")
+    )
+    proxy_key = api_key or probe_cfg.llm.api_key or os.environ.get("OPENAI_API_KEY", "EMPTY")
+
+    board_stats: dict[str, int] | None = None
+    proxy_stats: dict[str, int] | None = None
+    t0 = time.monotonic()
+    with contextlib.ExitStack() as stack:
+        endpoint: BoardEndpoint | None = None
+        if msgboard:
+            endpoint = stack.enter_context(EvoSwarmBoard(out_path / "msgboard", host=bind_host))
+        proxy_url = ""
+        proxy_obj: HostLLMProxy | None = None
+        if use_proxy:
+            proxy_obj = stack.enter_context(
+                HostLLMProxy(
+                    upstream_base_url=proxy_upstream,
+                    api_key=proxy_key,
+                    host=bind_host,
+                    max_tokens_budget=max_token_budget,
+                )
+            )
+            proxy_url = proxy_obj.url
+        oe_cfg, result = _run_with_services(endpoint, proxy_url)
+        if endpoint is not None:
+            board_stats = endpoint.stats()
+        if proxy_obj is not None:
+            proxy_stats = proxy_obj.stats()
+    wall_s = round(time.monotonic() - t0, 2)
+
+    totals = extract_usage_totals(out_path)
+    summary: dict[str, Any] = {
+        "program": str(prog_path),
+        "evaluator": str(eval_path),
+        "mode": mode,
+        "sandbox": sandbox,
+        "eval_sandbox": eval_sandbox,
+        "model": oe_cfg.llm.models[0].name if oe_cfg.llm.models else "",
+        "iterations": oe_cfg.max_iterations,
+        "msgboard": bool(msgboard),
+        "best_score": float(result.best_score),
+        "best_metrics": dict(result.metrics or {}),
+        "best_artifacts": _decode_artifacts(result.best_program),
+        "wall_seconds": wall_s,
+        "out_dir": str(out_path),
+        **totals,
+    }
+    if board_stats is not None:
+        summary["msgboard_stats"] = board_stats
+    if proxy_stats is not None:
+        summary["proxy_stats"] = proxy_stats
+    (out_path / "summary.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    return summary

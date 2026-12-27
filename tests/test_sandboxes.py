@@ -1,0 +1,76 @@
+"""Unit tests for pluggable sandboxes (local, Docker/Podman, Agent Substrate)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from evoswarm.sandboxes import (
+    DockerSandbox,
+    LocalSandbox,
+    SubstrateSandbox,
+    actor_name_for_session,
+    build_router_egress_policy,
+    make_sandbox,
+    write_file_command,
+)
+from evoswarm.sandboxes.docker import rewrite_loopback_for_container
+
+
+@pytest.mark.asyncio
+async def test_local_sandbox_lifecycle_exec_timeout_and_cleanup() -> None:
+    sb = LocalSandbox(session_id="local-test")
+    await sb.start()
+    workdir = Path(sb.workdir)
+    assert workdir.exists()
+    try:
+        r = await sb.exec(write_file_command(str(workdir / "hi.txt"), "hello world"))
+        assert r.return_code == 0
+        r2 = await sb.exec("cat hi.txt")
+        assert r2.stdout.strip() == "hello world"
+        r3 = await sb.exec("sleep 5", timeout_sec=1)
+        assert r3.return_code == 124
+        assert sb.host_url("http://127.0.0.1:9000") == "http://127.0.0.1:9000"
+    finally:
+        await sb.stop()
+    assert not workdir.exists()
+
+
+def test_docker_sandbox_commands_and_host_translation() -> None:
+    sb = DockerSandbox(
+        session_id="docker-test",
+        image="python:3.12-slim",
+        memory="1g",
+        cpus="1",
+        network="none",
+        readonly_workspace=True,
+        engine="docker",
+    )
+    cmd = sb.build_run_command("evoswarm-test")
+    assert "docker" == cmd[0]
+    assert "--rm" in cmd
+    assert "--network" in cmd and "none" in cmd
+    assert "--read-only" in cmd
+    assert sb.host_url("http://127.0.0.1:8080/v1") == "http://host.docker.internal:8080/v1"
+    assert sb.host_url("https://api.openai.com/v1") == "https://api.openai.com/v1"
+    assert rewrite_loopback_for_container("http://localhost:5000") == "http://host.docker.internal:5000"
+
+
+def test_substrate_helpers_and_factory() -> None:
+    name = actor_name_for_session("Round_1/Slot_0_Very_Long_Session_Name_1234567890")
+    assert name.startswith("evoswarm-")
+    assert name == name.lower()
+    assert len(name) <= 48
+
+    policy = build_router_egress_policy("router.example.internal", jwt_expiration_seconds=600)
+    rule = policy["rules"][0]["http"]
+    assert rule["hostnames"] == ["router.example.internal"]
+    assert rule["effects"]["replaceHeaders"][0]["actorJwt"]["expirationSeconds"] == 600
+
+    cmd = write_file_command("/workspace/a.py", "line = '__EVOSWARM_EOF__'\n")
+    assert "__EVOSWARM_EOF___X" in cmd
+
+    assert isinstance(make_sandbox("local", "s1"), LocalSandbox)
+    assert isinstance(make_sandbox("docker", "s2"), DockerSandbox)
+    assert isinstance(make_sandbox("substrate", "s3"), SubstrateSandbox)

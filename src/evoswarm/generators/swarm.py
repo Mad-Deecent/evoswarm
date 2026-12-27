@@ -1,0 +1,294 @@
+"""Language-agnostic collaborating micro-swarm `LLMInterface` with peer Msgboard."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Callable
+from typing import Any
+
+from openevolve.llm.base import LLMInterface
+
+from evoswarm.board import BoardEndpoint
+from evoswarm.generators.pi_agent import (
+    SandboxRunResult,
+    build_agent_task_prompt,
+    extract_parent_code,
+    language_for_filename,
+    run_pi_sandbox_once,
+)
+from evoswarm.generators.vllm_openai import VLLMOpenAILLM
+from evoswarm.sandboxes import SandboxKind
+
+DEFAULT_ROLES: list[tuple[str, str]] = [
+    (
+        "refiner",
+        "Role: REFINER. Make focused, measurable improvements to `{program}` while preserving correctness.",
+    ),
+    (
+        "explorer",
+        "Role: EXPLORER. Try a qualitatively different algorithm or structure in `{program}`.",
+    ),
+    (
+        "critic",
+        "Role: CRITIC. Spot bottlenecks, loose constraints, or edge cases in `{program}` and fix them cleanly.",
+    ),
+]
+
+
+class SwarmLLM(LLMInterface):
+    """Parallel Pi specialists collaborating over `msgboard`, synthesized for OpenEvolve."""
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        api_base: str,
+        api_key: str = "EMPTY",
+        sandbox_llm_base_url: str = "",
+        program_filename: str = "solution.py",
+        seed_code: str = "",
+        sandbox_backend: SandboxKind = "local",
+        sandbox_kwargs: dict[str, Any] | None = None,
+        verify_cmd: str = "",
+        evaluator_source: str = "",
+        swarm_agents: int = 2,
+        roles: list[tuple[str, str]] | None = None,
+        max_tokens: int = 4096,
+        max_turns: int = 6,
+        output_budget: int = 4500,
+        command_timeout_s: float = 15.0,
+        slot_timeout_s: float = 150.0,
+        enable_thinking: bool | None = False,
+        board: BoardEndpoint | None = None,
+        sandbox_factory: Callable[[str], Any] | None = None,
+        synthesizer: LLMInterface | None = None,
+    ) -> None:
+        self.model = model
+        self.api_base = api_base
+        self.api_key = api_key
+        self.sandbox_llm_base_url = sandbox_llm_base_url
+        self.program_filename = program_filename
+        self.seed_code = seed_code
+        self.sandbox_backend: SandboxKind = sandbox_backend
+        self.sandbox_kwargs = dict(sandbox_kwargs or {})
+        self.verify_cmd = verify_cmd
+        self.evaluator_source = evaluator_source
+        self.swarm_agents = max(2, int(swarm_agents))
+        self.roles = list(roles) if roles else list(DEFAULT_ROLES)
+        self.max_tokens = int(max_tokens)
+        self.max_turns = int(max_turns)
+        self.output_budget = int(output_budget)
+        self.command_timeout_s = float(command_timeout_s)
+        self.slot_timeout_s = float(slot_timeout_s)
+        self.enable_thinking = enable_thinking
+        self.board = board
+        self.sandbox_factory = sandbox_factory
+        self._synthesizer = synthesizer or VLLMOpenAILLM(
+            model=model,
+            api_base=api_base,
+            api_key=api_key,
+            temperature=0.4,
+            max_tokens=max_tokens,
+            enable_thinking=enable_thinking,
+        )
+        self.last_usage: dict[str, int] | None = None
+
+    async def generate(self, prompt: str, **kwargs: Any) -> str:
+        sys_msg = str(kwargs.pop("system_message", "") or "")
+        return await self.generate_with_context(
+            system_message=sys_msg,
+            messages=[{"role": "user", "content": prompt}],
+            **kwargs,
+        )
+
+    async def _run_specialist(
+        self,
+        batch_id: str,
+        role_name: str,
+        role_template: str,
+        start_code: str,
+        oe_context: str,
+        effective_verify: str,
+        has_live_board: bool,
+    ) -> SandboxRunResult | None:
+        prompt = build_agent_task_prompt(
+            role_instruction=role_template.format(program=self.program_filename),
+            program_path=self.program_filename,
+            oe_context=oe_context,
+            max_turns=self.max_turns,
+            verify_cmd=effective_verify,
+            has_live_board=has_live_board,
+        )
+        try:
+            return await run_pi_sandbox_once(
+                session_id=f"sw-{batch_id}-{role_name}",
+                start_code=start_code,
+                task_prompt=prompt,
+                model=self.model,
+                program_filename=self.program_filename,
+                sandbox_backend=self.sandbox_backend,
+                sandbox_kwargs=self.sandbox_kwargs,
+                llm_base_url=self.sandbox_llm_base_url or self.api_base,
+                llm_api_key="EMPTY" if self.sandbox_llm_base_url else self.api_key,
+                verify_cmd=effective_verify,
+                evaluator_source=self.evaluator_source,
+                board=self.board,
+                agent_name=f"{role_name}-{batch_id}",
+                max_tokens=self.max_tokens,
+                max_turns=self.max_turns,
+                output_budget=self.output_budget,
+                command_timeout_s=self.command_timeout_s,
+                slot_timeout_s=self.slot_timeout_s,
+                enable_thinking=self.enable_thinking,
+                sandbox_factory=self.sandbox_factory,
+            )
+        except Exception:  # noqa: BLE001 - isolate individual specialist sandbox failures
+            return None
+
+    async def generate_with_context(
+        self, system_message: str, messages: list[dict[str, str]], **kwargs: Any
+    ) -> str:
+        del kwargs
+        user_text = "\n\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
+        combined = f"{system_message}\n\n{user_text}".strip()
+        if self.board is not None:
+            digest = self.board.read_findings()
+            if digest:
+                combined = f"{combined}\n\n## Shared Msgboard — Recent Notes\n{digest}"
+
+        start_code = extract_parent_code(user_text, self.seed_code)
+        effective_verify = self.verify_cmd
+        if not effective_verify and self.evaluator_source:
+            effective_verify = f"python3 .evoswarm/run_eval.py {self.program_filename}"
+        has_live_board = self.board is not None and self.sandbox_backend in ("local", "docker")
+
+        batch_id = uuid.uuid4().hex[:8]
+        picked_roles = [self.roles[i % len(self.roles)] for i in range(self.swarm_agents)]
+
+        raw_results = await asyncio.gather(
+            *(
+                self._run_specialist(
+                    batch_id,
+                    role_name,
+                    role_tmpl,
+                    start_code,
+                    combined,
+                    effective_verify,
+                    has_live_board,
+                )
+                for role_name, role_tmpl in picked_roles
+            )
+        )
+
+        lang = language_for_filename(self.program_filename)
+        p_total = 0
+        c_total = 0
+        sections: list[str] = []
+        for (role_name, _), res in zip(picked_roles, raw_results, strict=True):
+            if res is None:
+                continue
+            p_total += res.prompt_tokens
+            c_total += res.completion_tokens
+            if self.board is not None and res.note and res.code.strip() != start_code.strip():
+                self.board.post_finding(f"swarm-{role_name}", res.note)
+            note_line = f"Note: {res.note}\n" if res.note else ""
+            sections.append(
+                f"### Specialist `{role_name}` ({res.turns} turns)\n"
+                f"{note_line}"
+                f"```{lang}\n{res.code}\n```"
+            )
+
+        if not sections:
+            self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+            return f"```{lang}\n{start_code.strip()}\n```"
+
+        synth_prompt = (
+            f"You are synthesizing the work of parallel specialists who edited and tested "
+            f"`{self.program_filename}` in isolated sandboxes. Combine their strongest ideas "
+            f"into ONE clean, valid standalone file. Respond with a single fenced ```{lang}``` "
+            f"block.\n\n" + "\n\n".join(sections)
+        )
+        synthesized = await self._synthesizer.generate_with_context(
+            system_message=system_message,
+            messages=[{"role": "user", "content": synth_prompt}],
+        )
+        s_usage = getattr(self._synthesizer, "last_usage", None) or {}
+        p_total += int(s_usage.get("prompt_tokens", 0) or 0)
+        c_total += int(s_usage.get("completion_tokens", 0) or 0)
+        self.last_usage = {
+            "prompt_tokens": p_total,
+            "completion_tokens": c_total,
+            "total_tokens": p_total + c_total,
+        }
+        return synthesized
+
+
+class SwarmFactory:
+    """Picklable factory for OpenEvolve `LLMModelConfig.init_client`.
+
+    Plain class (not a dataclass) so `dataclasses.asdict()` keeps it callable.
+    """
+
+    def __init__(
+        self,
+        *,
+        program_filename: str = "solution.py",
+        seed_code: str = "",
+        sandbox_backend: SandboxKind = "local",
+        sandbox_kwargs: dict[str, Any] | None = None,
+        verify_cmd: str = "",
+        evaluator_source: str = "",
+        swarm_agents: int = 2,
+        roles: list[tuple[str, str]] | None = None,
+        max_tokens: int = 4096,
+        max_turns: int = 6,
+        output_budget: int = 4500,
+        command_timeout_s: float = 15.0,
+        slot_timeout_s: float = 150.0,
+        enable_thinking: bool | None = False,
+        board: BoardEndpoint | None = None,
+        sandbox_llm_base_url: str = "",
+    ) -> None:
+        self.program_filename = program_filename
+        self.seed_code = seed_code
+        self.sandbox_backend: SandboxKind = sandbox_backend
+        self.sandbox_kwargs = dict(sandbox_kwargs or {})
+        self.verify_cmd = verify_cmd
+        self.evaluator_source = evaluator_source
+        self.swarm_agents = swarm_agents
+        self.roles = roles
+        self.max_tokens = max_tokens
+        self.max_turns = max_turns
+        self.output_budget = output_budget
+        self.command_timeout_s = command_timeout_s
+        self.slot_timeout_s = slot_timeout_s
+        self.enable_thinking = enable_thinking
+        self.board = board
+        self.sandbox_llm_base_url = sandbox_llm_base_url
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, SwarmFactory) and self.__dict__ == other.__dict__
+
+    def __call__(self, model_cfg: Any) -> SwarmLLM:
+        return SwarmLLM(
+            model=model_cfg.name,
+            api_base=model_cfg.api_base,
+            api_key=getattr(model_cfg, "api_key", None) or "EMPTY",
+            sandbox_llm_base_url=self.sandbox_llm_base_url,
+            program_filename=self.program_filename,
+            seed_code=self.seed_code,
+            sandbox_backend=self.sandbox_backend,
+            sandbox_kwargs=self.sandbox_kwargs,
+            verify_cmd=self.verify_cmd,
+            evaluator_source=self.evaluator_source,
+            swarm_agents=self.swarm_agents,
+            roles=self.roles,
+            max_tokens=self.max_tokens,
+            max_turns=self.max_turns,
+            output_budget=self.output_budget,
+            command_timeout_s=self.command_timeout_s,
+            slot_timeout_s=self.slot_timeout_s,
+            enable_thinking=self.enable_thinking,
+            board=self.board,
+        )

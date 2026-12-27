@@ -1,0 +1,253 @@
+"""Generic sandboxed evaluator wrapper for any standard OpenEvolve `evaluator.py`."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import math
+import subprocess
+import sys
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from openevolve.evaluation_result import EvaluationResult
+
+from evoswarm.sandboxes import (
+    DEFAULT_ATESPACE,
+    DockerSandbox,
+    write_file_command,
+)
+
+EvalSandboxKind = Literal["docker", "substrate"]
+
+_RESULT_PREFIX = "EVOSWARM_EVAL:"
+
+_RUNNER_SCRIPT = """import importlib.util, json, sys, traceback
+
+eval_path, prog_path = sys.argv[1], sys.argv[2]
+try:
+    spec = importlib.util.spec_from_file_location("evoswarm_eval_mod", eval_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = mod.evaluate(prog_path)
+    if hasattr(out, "metrics"):
+        payload = {"metrics": dict(out.metrics), "artifacts": dict(getattr(out, "artifacts", {}) or {})}
+    else:
+        payload = {"metrics": dict(out), "artifacts": {}}
+except Exception:
+    payload = {"metrics": {"combined_score": 0.0}, "artifacts": {"error": traceback.format_exc()[-1500:]}}
+print("EVOSWARM_EVAL:" + json.dumps(payload, default=str))
+"""
+
+
+def _parse_payload(stdout: str, stderr: str = "") -> EvaluationResult:
+    for line in reversed(stdout.splitlines()):
+        if line.startswith(_RESULT_PREFIX):
+            try:
+                data = json.loads(line[len(_RESULT_PREFIX) :])
+                raw_metrics = data.get("metrics") or {}
+                metrics: dict[str, float] = {}
+                for k, v in raw_metrics.items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                        metrics[str(k)] = float(v)
+                metrics.setdefault("combined_score", 0.0)
+                artifacts = {str(k): str(v)[:1500] for k, v in (data.get("artifacts") or {}).items()}
+                return EvaluationResult(metrics=metrics, artifacts=artifacts)
+            except (ValueError, TypeError):
+                break
+    return EvaluationResult(
+        metrics={"combined_score": 0.0},
+        artifacts={"error": (stderr or stdout or "evaluator produced no result")[-1500:]},
+    )
+
+
+def run_evaluator_local(
+    evaluator_path: Path, program_path: Path, timeout_s: float = 60.0
+) -> EvaluationResult:
+    """Run an OpenEvolve `evaluator.py` locally in an isolated subprocess."""
+    cmd = [sys.executable, "-I", "-B", "-c", _RUNNER_SCRIPT, str(evaluator_path), str(program_path)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+        return _parse_payload(proc.stdout or "", proc.stderr or "")
+    except subprocess.TimeoutExpired:
+        return EvaluationResult(
+            metrics={"combined_score": 0.0},
+            artifacts={"error": f"evaluation timed out after {timeout_s}s"},
+        )
+
+
+def _run_in_docker(
+    evaluator_source: str,
+    program_source: str,
+    program_filename: str,
+    *,
+    image: str,
+    timeout_s: float,
+) -> EvaluationResult:
+    async def _go() -> EvaluationResult:
+        sb = DockerSandbox(
+            session_id=f"eval-{uuid.uuid4().hex[:8]}",
+            image=image,
+            network="none",
+        )
+        await sb.start()
+        try:
+            cmds = [
+                write_file_command("/workspace/evaluator.py", evaluator_source),
+                write_file_command(f"/workspace/{program_filename}", program_source),
+                write_file_command("/workspace/_runner.py", _RUNNER_SCRIPT),
+            ]
+            await sb.exec("\n".join(cmds), timeout_sec=30)
+            res = await sb.exec(
+                f"python3 -I -B /workspace/_runner.py /workspace/evaluator.py /workspace/{program_filename}",
+                timeout_sec=int(timeout_s),
+            )
+            return _parse_payload(res.stdout, res.stderr)
+        finally:
+            await sb.stop()
+
+    return asyncio.run(_go())
+
+
+def _run_in_substrate(
+    evaluator_source: str,
+    program_source: str,
+    program_filename: str,
+    *,
+    template: str,
+    atespace: str,
+    timeout_s: float,
+    fanout_bin: str,
+) -> EvaluationResult:
+    code = (
+        f"import json, subprocess, sys, tempfile\n"
+        f"from pathlib import Path\n"
+        f"d = Path(tempfile.mkdtemp())\n"
+        f"(d / 'evaluator.py').write_text({evaluator_source!r}, encoding='utf-8')\n"
+        f"(d / {program_filename!r}).write_text({program_source!r}, encoding='utf-8')\n"
+        f"(d / '_runner.py').write_text({_RUNNER_SCRIPT!r}, encoding='utf-8')\n"
+        f"p = subprocess.run([sys.executable, '-I', '-B', str(d / '_runner.py'), "
+        f"str(d / 'evaluator.py'), str(d / {program_filename!r})], capture_output=True, text=True)\n"
+        f"sys.stdout.write(p.stdout)\n"
+        f"sys.stderr.write(p.stderr)\n"
+    )
+    payload = json.dumps({"id": "eval", "code": code, "timeout": timeout_s}, ensure_ascii=True)
+    cmd = [
+        fanout_bin,
+        "--template",
+        template,
+        "--atespace",
+        atespace,
+        "--path",
+        "/exec",
+        "--concurrency",
+        "1",
+        "--timeout",
+        str(float(timeout_s) + 30.0),
+        "--input",
+        "-",
+        "--output",
+        "-",
+    ]
+    proc = subprocess.run(cmd, input=payload + "\n", capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return EvaluationResult(
+            metrics={"combined_score": 0.0},
+            artifacts={"error": f"substrate-fanout failed: {proc.stderr.strip()[-1000:]}"},
+        )
+    rec = json.loads(proc.stdout.splitlines()[0])
+    return _parse_payload(str(rec.get("stdout") or ""), str(rec.get("stderr") or ""))
+
+
+@dataclass(frozen=True)
+class SandboxedEvaluator:
+    """Picklable OpenEvolve evaluator wrapping any user `evaluator.py` in a sandbox."""
+
+    evaluator_path: str
+    backend: EvalSandboxKind = "docker"
+    program_filename: str = "solution.py"
+    image: str = "python:3.12-slim"
+    template: str = "py-eval-v1"
+    atespace: str = DEFAULT_ATESPACE
+    timeout_s: float = 60.0
+    fanout_bin: str = "substrate-fanout"
+    feature_dimensions: tuple[str, ...] = ()
+
+    def __call__(self, program_path: str) -> EvaluationResult:
+        eval_src = Path(self.evaluator_path).read_text(encoding="utf-8")
+        prog_src = Path(program_path).read_text(encoding="utf-8")
+        if self.backend == "docker":
+            res = _run_in_docker(
+                eval_src,
+                prog_src,
+                self.program_filename,
+                image=self.image,
+                timeout_s=self.timeout_s,
+            )
+        elif self.backend == "substrate":
+            res = _run_in_substrate(
+                eval_src,
+                prog_src,
+                self.program_filename,
+                template=self.template,
+                atespace=self.atespace,
+                timeout_s=self.timeout_s,
+                fanout_bin=self.fanout_bin,
+            )
+        else:
+            raise ValueError(f"Unsupported eval sandbox backend: {self.backend!r}")
+        for dim in self.feature_dimensions:
+            res.metrics.setdefault(dim, 0.0)
+        return res
+
+
+def check_evaluator_parity(
+    program_path: Path,
+    evaluator_path: Path,
+    *,
+    backend: EvalSandboxKind = "docker",
+    image: str = "python:3.12-slim",
+    template: str = "py-eval-v1",
+    atespace: str = DEFAULT_ATESPACE,
+    timeout_s: float = 60.0,
+    tol: float = 1e-9,
+) -> dict[str, Any]:
+    """Compare local vs sandboxed evaluation scores on any OpenEvolve problem."""
+    local_res = run_evaluator_local(evaluator_path, program_path, timeout_s=timeout_s)
+    remote_ev = SandboxedEvaluator(
+        evaluator_path=str(evaluator_path),
+        backend=backend,
+        program_filename=program_path.name,
+        image=image,
+        template=template,
+        atespace=atespace,
+        timeout_s=timeout_s,
+    )
+    remote_res = remote_ev(str(program_path))
+    ls = float(local_res.metrics.get("combined_score", 0.0))
+    rs = float(remote_res.metrics.get("combined_score", 0.0))
+    delta = abs(ls - rs)
+    return {
+        "program": str(program_path),
+        "evaluator": str(evaluator_path),
+        "backend": backend,
+        "local_score": ls,
+        "remote_score": rs,
+        "delta": delta,
+        "passed": delta <= tol,
+    }
+
+
+def load_evaluator_callable(evaluator_path: Path) -> Any:
+    """Quick helper verifying an evaluator file defines `evaluate`."""
+    spec = importlib.util.spec_from_file_location("evoswarm_check_eval", evaluator_path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"Cannot load evaluator module from {evaluator_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if not hasattr(mod, "evaluate"):
+        raise ValueError(f"{evaluator_path} must define evaluate(program_path)")
+    return mod.evaluate
