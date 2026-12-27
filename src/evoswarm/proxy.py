@@ -28,9 +28,14 @@ class HostLLMProxy:
         max_tokens_budget: int | None = None,
         default_reservation: int = 4096,
         timeout_s: float = 180.0,
+        route_upstreams: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         self.upstream_base_url = upstream_base_url.rstrip("/")
         self._api_key = api_key
+        self._route_upstreams: dict[str, tuple[str, str]] = {
+            name: (url.rstrip("/"), key)
+            for name, (url, key) in (route_upstreams or {}).items()
+        }
         self.host = host
         self.port = int(port)
         self.max_tokens_budget = max_tokens_budget
@@ -55,6 +60,13 @@ class HostLLMProxy:
         display_host = "127.0.0.1" if self.host == "0.0.0.0" else self.host
         return f"http://{display_host}:{bound_port}/v1"
 
+    def url_for(self, route: str) -> str:
+        if self._server is None:
+            raise RuntimeError("HostLLMProxy is not started")
+        bound_port = int(self._server.server_address[1])
+        display_host = "127.0.0.1" if self.host == "0.0.0.0" else self.host
+        return f"http://{display_host}:{bound_port}/route/{route}/v1"
+
     def stats(self) -> dict[str, int]:
         with self._lock:
             return {
@@ -66,10 +78,23 @@ class HostLLMProxy:
             }
 
     def _target_url(self, request_path: str) -> str:
+        url, _key = self._resolve_upstream(request_path)
+        return url
+
+    def _resolve_upstream(self, request_path: str) -> tuple[str, str]:
         base = self.upstream_base_url
-        if base.endswith("/v1") and request_path.startswith("/v1/"):
-            return f"{base}{request_path[3:]}"
-        return f"{base}{request_path}"
+        key = self._api_key
+        effective_path = request_path
+        if request_path.startswith("/route/"):
+            parts = request_path.split("/", 3)
+            if len(parts) >= 3 and parts[2] in self._route_upstreams:
+                route_name = parts[2]
+                base, key = self._route_upstreams[route_name]
+                rest = parts[3] if len(parts) == 4 else ""
+                effective_path = f"/{rest}" if rest else "/"
+        if base.endswith("/v1") and effective_path.startswith("/v1/"):
+            return f"{base}{effective_path[3:]}", key
+        return f"{base}{effective_path}", key
 
     @staticmethod
     def _estimate_prompt_tokens(parsed: dict[str, Any] | None, raw_body: bytes | None) -> int:
@@ -204,13 +229,13 @@ class HostLLMProxy:
                 if body_modified and isinstance(parsed, dict):
                     body = json.dumps(parsed).encode("utf-8")
 
+                target, upstream_key = proxy._resolve_upstream(self.path)
                 headers = {
                     "Content-Type": self.headers.get("Content-Type", "application/json"),
                 }
-                if proxy._api_key and proxy._api_key != "EMPTY":
-                    headers["Authorization"] = f"Bearer {proxy._api_key}"
+                if upstream_key and upstream_key != "EMPTY":
+                    headers["Authorization"] = f"Bearer {upstream_key}"
 
-                target = proxy._target_url(self.path)
                 with proxy._lock:
                     proxy._requests += 1
 

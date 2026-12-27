@@ -181,6 +181,24 @@ def swarm_run_cmd(
         raise typer.Exit(code=proc.returncode)
 
 
+def _parse_role_models(items: list[str] | None) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw in items or []:
+        if "=" not in raw:
+            raise typer.BadParameter(
+                f"Invalid --role-model {raw!r}: expected 'role=model' format."
+            )
+        role, model = raw.split("=", 1)
+        role = role.strip()
+        model = model.strip()
+        if not role or not model:
+            raise typer.BadParameter(
+                f"Invalid --role-model {raw!r}: both role and model must be non-empty."
+            )
+        parsed[role] = model
+    return parsed
+
+
 @app.command("evolve")
 def evolve_cmd(
     initial_program: Annotated[Path, typer.Argument(help="Path to initial program file")],
@@ -223,6 +241,25 @@ def evolve_cmd(
         str,
         typer.Option(help="Optional separate model name for swarm synthesis (defaults to --model)"),
     ] = "",
+    synthesizer_base_url: Annotated[
+        str,
+        typer.Option(
+            help="Optional separate OpenAI-compatible base URL for swarm synthesis"
+        ),
+    ] = "",
+    synthesizer_api_key: Annotated[
+        str,
+        typer.Option(
+            help="Optional API key for --synthesizer-base-url (or set EVOSWARM_SYNTHESIZER_API_KEY)"
+        ),
+    ] = "",
+    role_model: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--role-model",
+            help="Per-role model override `role=model` (repeatable, e.g. --role-model planner=cartridge-seed-r4)",
+        ),
+    ] = None,
     select_best: Annotated[
         bool,
         typer.Option(
@@ -275,6 +312,9 @@ def evolve_cmd(
         pi_slot_timeout=pi_slot_timeout,
         swarm_agents=swarm_agents,
         synthesizer_model=synthesizer_model,
+        synthesizer_base_url=synthesizer_base_url,
+        synthesizer_api_key=synthesizer_api_key,
+        role_models=_parse_role_models(role_model),
         select_best=select_best,
         verify_cmd=verify_cmd,
         msgboard=msgboard,

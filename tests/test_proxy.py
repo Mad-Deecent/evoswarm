@@ -290,3 +290,91 @@ def test_host_llm_proxy_estimates_prompt_and_clamps_max_tokens() -> None:
         upstream.shutdown()
         upstream.server_close()
         thread.join(timeout=5)
+
+
+def test_host_llm_proxy_multi_upstream_isolates_auth_and_shares_budget() -> None:
+    seen_a: list[str | None] = []
+    seen_b: list[str | None] = []
+
+    def _make_handler(seen: list[str | None], tokens: int) -> type[BaseHTTPRequestHandler]:
+        class _H(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                seen.append(self.headers.get("Authorization"))
+                body = json.dumps(
+                    {
+                        "choices": [{"message": {"content": "ok"}}],
+                        "usage": {
+                            "prompt_tokens": tokens // 2,
+                            "completion_tokens": tokens - (tokens // 2),
+                            "total_tokens": tokens,
+                        },
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+        return _H
+
+    up_a = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(seen_a, 40))
+    up_b = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(seen_b, 40))
+    t_a = threading.Thread(target=up_a.serve_forever, daemon=True)
+    t_b = threading.Thread(target=up_b.serve_forever, daemon=True)
+    t_a.start()
+    t_b.start()
+    try:
+        with HostLLMProxy(
+            upstream_base_url=f"http://127.0.0.1:{up_a.server_address[1]}/v1",
+            api_key="spec-secret",
+            max_tokens_budget=90,
+            route_upstreams={
+                "synthesizer": (
+                    f"http://127.0.0.1:{up_b.server_address[1]}/v1",
+                    "synth-secret",
+                )
+            },
+        ) as proxy:
+            # Default route hits upstream A with spec-secret (uses 40 -> 50 left).
+            r1 = httpx.post(
+                f"{proxy.url}/chat/completions",
+                headers={"Authorization": "Bearer EMPTY"},
+                json={"model": "m-a", "max_tokens": 20, "messages": []},
+                timeout=10,
+            )
+            assert r1.status_code == 200
+            assert seen_a == ["Bearer spec-secret"]
+            assert seen_b == []
+
+            # Synthesizer route hits upstream B with synth-secret (uses 40 -> 10 left).
+            r2 = httpx.post(
+                f"{proxy.url_for('synthesizer')}/chat/completions",
+                headers={"Authorization": "Bearer EMPTY"},
+                json={"model": "m-b", "max_tokens": 20, "messages": []},
+                timeout=10,
+            )
+            assert r2.status_code == 200
+            assert seen_b == ["Bearer synth-secret"]
+
+            # Shared budget blocks further calls across BOTH routes (total=80, est_prompt>10).
+            r3 = httpx.post(
+                f"{proxy.url_for('synthesizer')}/chat/completions",
+                json={"model": "m-b", "max_tokens": 10, "messages": [{"role": "user", "content": "z" * 60}]},
+                timeout=10,
+            )
+            assert r3.status_code == 429
+            assert proxy.stats()["total_tokens"] == 80
+            assert proxy.stats()["blocked"] == 1
+    finally:
+        up_a.shutdown()
+        up_a.server_close()
+        up_b.shutdown()
+        up_b.server_close()
+        t_a.join(timeout=5)
+        t_b.join(timeout=5)

@@ -46,6 +46,41 @@ DEFAULT_ROLES: list[tuple[str, str]] = [
     ),
 ]
 
+KNOWN_ROLE_PROMPTS: dict[str, str] = {
+    **dict(DEFAULT_ROLES),
+    "planner": (
+        "Role: PLANNER. Design a clear algorithmic plan and implement a clean baseline improvement in `{program}`."
+    ),
+    "solver": (
+        "Role: SOLVER. Implement and verify the strongest concrete solution in `{program}`."
+    ),
+    "verifier": (
+        "Role: VERIFIER. Stress-test `{program}`, catch edge cases or bugs, and tighten numerical/logical accuracy."
+    ),
+}
+
+
+def resolve_swarm_roles(
+    roles: list[tuple[str, str]] | None,
+    role_models: dict[str, str] | None,
+) -> list[tuple[str, str]]:
+    """Resolve specialist role list from explicit roles or custom `role_models` keys."""
+    if roles:
+        return list(roles)
+    default_names = {r for r, _ in DEFAULT_ROLES}
+    if role_models and any(name not in default_names for name in role_models):
+        return [
+            (
+                name,
+                KNOWN_ROLE_PROMPTS.get(
+                    name,
+                    f"Role: {name.upper()}. Make focused, verified improvements to `{{program}}`.",
+                ),
+            )
+            for name in role_models
+        ]
+    return list(DEFAULT_ROLES)
+
 
 class SwarmLLM(LLMInterface):
     """Parallel Pi specialists collaborating over `msgboard`, synthesized for OpenEvolve."""
@@ -58,6 +93,9 @@ class SwarmLLM(LLMInterface):
         api_key: str = "EMPTY",
         sandbox_llm_base_url: str = "",
         synthesizer_model: str = "",
+        synthesizer_base_url: str = "",
+        synthesizer_api_key: str = "",
+        role_models: dict[str, str] | None = None,
         program_filename: str = "solution.py",
         seed_code: str = "",
         sandbox_backend: SandboxKind = "local",
@@ -86,6 +124,13 @@ class SwarmLLM(LLMInterface):
         self.api_key = api_key
         self.sandbox_llm_base_url = sandbox_llm_base_url
         self.synthesizer_model = synthesizer_model
+        self.synthesizer_base_url = synthesizer_base_url
+        self.synthesizer_api_key = synthesizer_api_key
+        self.role_models: dict[str, str] = {
+            k.strip(): v.strip()
+            for k, v in (role_models or {}).items()
+            if k.strip() and v.strip()
+        }
         self.program_filename = program_filename
         self.seed_code = seed_code
         self.sandbox_backend: SandboxKind = sandbox_backend
@@ -97,7 +142,7 @@ class SwarmLLM(LLMInterface):
         self.atespace = atespace
         self.select_best = bool(select_best)
         self.swarm_agents = max(2, int(swarm_agents))
-        self.roles = list(roles) if roles else list(DEFAULT_ROLES)
+        self.roles = resolve_swarm_roles(roles, self.role_models)
         self.max_tokens = int(max_tokens)
         self.max_turns = int(max_turns)
         self.output_budget = int(output_budget)
@@ -107,10 +152,18 @@ class SwarmLLM(LLMInterface):
         self.board = board
         self.sandbox_factory = sandbox_factory
         self.candidate_evaluator = candidate_evaluator
+        synth_base = synthesizer_base_url or sandbox_llm_base_url or api_base
+        synth_key = (
+            synthesizer_api_key
+            if synthesizer_base_url
+            else ("EMPTY" if sandbox_llm_base_url else api_key)
+        )
+        if "/route/" in synth_base or (sandbox_llm_base_url and synth_base == sandbox_llm_base_url):
+            synth_key = "EMPTY"
         self._synthesizer = synthesizer or VLLMOpenAILLM(
             model=self.synthesizer_model or model,
-            api_base=sandbox_llm_base_url or api_base,
-            api_key="EMPTY" if sandbox_llm_base_url else api_key,
+            api_base=synth_base,
+            api_key=synth_key,
             temperature=0.4,
             max_tokens=max_tokens,
             enable_thinking=enable_thinking,
@@ -179,6 +232,8 @@ class SwarmLLM(LLMInterface):
             "scores": scores,
             "synth_beat_best_individual": synth_beat,
         }
+        if self.role_models:
+            self.last_selection["role_models"] = dict(self.role_models)
         if self.board is not None:
             self.board.post_finding(
                 "swarm-select",
@@ -214,12 +269,13 @@ class SwarmLLM(LLMInterface):
             has_live_board=has_live_board,
             board_digest=board_digest,
         )
+        specialist_model = self.role_models.get(role_name) or self.model
         try:
             return await run_pi_sandbox_once(
                 session_id=f"sw-{batch_id}-{role_name}",
                 start_code=start_code,
                 task_prompt=prompt,
-                model=self.model,
+                model=specialist_model,
                 program_filename=self.program_filename,
                 sandbox_backend=self.sandbox_backend,
                 sandbox_kwargs=self.sandbox_kwargs,
@@ -293,8 +349,9 @@ class SwarmLLM(LLMInterface):
                 cand_name = role_name if sum(1 for r, _ in picked_roles if r == role_name) == 1 else f"{role_name}-{idx}"
                 indiv_candidates.append((cand_name, res.code))
             note_line = f"Note: {res.note}\n" if res.note else ""
+            specialist_model = self.role_models.get(role_name) or self.model
             sections.append(
-                f"### Specialist `{role_name}` ({res.turns} turns)\n"
+                f"### Specialist `{role_name}` (`{specialist_model}`, {res.turns} turns)\n"
                 f"{note_line}"
                 f"```{lang}\n{res.code}\n```"
             )
@@ -358,6 +415,9 @@ class SwarmFactory:
         atespace: str = DEFAULT_ATESPACE,
         select_best: bool = True,
         synthesizer_model: str = "",
+        synthesizer_base_url: str = "",
+        synthesizer_api_key: str = "",
+        role_models: dict[str, str] | None = None,
         swarm_agents: int = 3,
         roles: list[tuple[str, str]] | None = None,
         max_tokens: int = 4096,
@@ -380,6 +440,9 @@ class SwarmFactory:
         self.atespace = atespace
         self.select_best = bool(select_best)
         self.synthesizer_model = synthesizer_model
+        self.synthesizer_base_url = synthesizer_base_url
+        self.synthesizer_api_key = synthesizer_api_key
+        self.role_models = dict(role_models) if role_models else {}
         self.swarm_agents = swarm_agents
         self.roles = roles
         self.max_tokens = max_tokens
@@ -401,6 +464,9 @@ class SwarmFactory:
             api_key=getattr(model_cfg, "api_key", None) or "EMPTY",
             sandbox_llm_base_url=self.sandbox_llm_base_url,
             synthesizer_model=self.synthesizer_model,
+            synthesizer_base_url=self.synthesizer_base_url,
+            synthesizer_api_key=self.synthesizer_api_key,
+            role_models=self.role_models,
             program_filename=self.program_filename,
             seed_code=self.seed_code,
             sandbox_backend=self.sandbox_backend,

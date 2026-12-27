@@ -140,6 +140,9 @@ def _make_factory(
     pi_slot_timeout: float,
     swarm_agents: int,
     synthesizer_model: str,
+    synthesizer_base_url: str,
+    synthesizer_api_key: str,
+    role_models: dict[str, str] | None,
     select_best: bool,
     resolved_eval_sandbox: str,
     eval_image: str,
@@ -185,6 +188,9 @@ def _make_factory(
             atespace=atespace,
             select_best=select_best,
             synthesizer_model=synthesizer_model,
+            synthesizer_base_url=synthesizer_base_url,
+            synthesizer_api_key=synthesizer_api_key,
+            role_models=role_models,
             swarm_agents=swarm_agents,
             max_tokens=max_tokens,
             max_turns=min(pi_max_turns, 8),
@@ -214,6 +220,9 @@ def build_openevolve_config(
     pi_slot_timeout: float = 150.0,
     swarm_agents: int = 3,
     synthesizer_model: str = "",
+    synthesizer_base_url: str = "",
+    synthesizer_api_key: str = "",
+    role_models: dict[str, str] | None = None,
     select_best: bool = True,
     resolved_eval_sandbox: str = "none",
     eval_image: str = "python:3.12-slim",
@@ -278,6 +287,9 @@ def build_openevolve_config(
             pi_slot_timeout=pi_slot_timeout,
             swarm_agents=swarm_agents,
             synthesizer_model=synthesizer_model,
+            synthesizer_base_url=synthesizer_base_url,
+            synthesizer_api_key=synthesizer_api_key,
+            role_models=role_models,
             select_best=select_best,
             resolved_eval_sandbox=resolved_eval_sandbox,
             eval_image=eval_image,
@@ -316,6 +328,9 @@ def run_evolve(
     pi_slot_timeout: float = 150.0,
     swarm_agents: int = 3,
     synthesizer_model: str = "",
+    synthesizer_base_url: str = "",
+    synthesizer_api_key: str = "",
+    role_models: dict[str, str] | None = None,
     select_best: bool = True,
     verify_cmd: str = "",
     msgboard: bool = False,
@@ -346,7 +361,10 @@ def run_evolve(
         }
 
     def _run_with_services(
-        board: BoardEndpoint | None, sandbox_llm_base_url: str = ""
+        board: BoardEndpoint | None,
+        sandbox_llm_base_url: str = "",
+        eff_synth_base_url: str = "",
+        eff_synth_api_key: str = "",
     ) -> Any:
         oe_cfg = build_openevolve_config(
             prog_path,
@@ -365,6 +383,9 @@ def run_evolve(
             pi_slot_timeout=pi_slot_timeout,
             swarm_agents=swarm_agents,
             synthesizer_model=synthesizer_model,
+            synthesizer_base_url=eff_synth_base_url,
+            synthesizer_api_key=eff_synth_api_key,
+            role_models=role_models,
             select_best=select_best,
             resolved_eval_sandbox=effective_eval_sandbox,
             eval_image=eval_image,
@@ -411,6 +432,10 @@ def run_evolve(
         or os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1")
     )
     proxy_key = api_key or probe_cfg.llm.api_key or os.environ.get("OPENAI_API_KEY", "EMPTY")
+    clean_synth_url = synthesizer_base_url.strip()
+    effective_synth_key = (
+        synthesizer_api_key or os.environ.get("EVOSWARM_SYNTHESIZER_API_KEY", "") or proxy_key
+    )
 
     board_stats: dict[str, int] | None = None
     proxy_stats: dict[str, int] | None = None
@@ -440,18 +465,29 @@ def run_evolve(
                 sandbox_kwargs["board_advertise_host"] = clean_board_host
                 sandbox_kwargs["board_port"] = actual_port
         proxy_url = ""
+        eff_synth_base_url = clean_synth_url
+        eff_synth_api_key = effective_synth_key if clean_synth_url else ""
         proxy_obj: HostLLMProxy | None = None
         if use_proxy:
+            route_upstreams = (
+                {"synthesizer": (clean_synth_url, effective_synth_key)} if clean_synth_url else None
+            )
             proxy_obj = stack.enter_context(
                 HostLLMProxy(
                     upstream_base_url=proxy_upstream,
                     api_key=proxy_key,
                     host=bind_host,
                     max_tokens_budget=max_token_budget,
+                    route_upstreams=route_upstreams,
                 )
             )
             proxy_url = proxy_obj.url
-        oe_cfg, result = _run_with_services(endpoint, proxy_url)
+            if clean_synth_url:
+                eff_synth_base_url = proxy_obj.url_for("synthesizer")
+                eff_synth_api_key = "EMPTY"
+        oe_cfg, result = _run_with_services(
+            endpoint, proxy_url, eff_synth_base_url, eff_synth_api_key
+        )
         if endpoint is not None:
             board_stats = endpoint.stats()
         if proxy_obj is not None:
@@ -479,6 +515,10 @@ def run_evolve(
         summary["msgboard_stats"] = board_stats
     if proxy_stats is not None:
         summary["proxy_stats"] = proxy_stats
+    if role_models:
+        summary["role_models"] = dict(role_models)
+    if synthesizer_model:
+        summary["synthesizer_model"] = synthesizer_model
     (out_path / "summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
     )

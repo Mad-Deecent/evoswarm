@@ -227,3 +227,61 @@ def test_cli_sandbox_gc_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
     assert data["matched"] == ["evoswarm-old-1"]
     assert captured["max_age_seconds"] == 900.0
     assert captured["dry_run"] is True
+
+
+def test_parse_role_models_and_mcp_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    import typer
+
+    from evoswarm.cli import _parse_role_models
+
+    assert _parse_role_models(["planner=c-plan", "solver = c-solve"]) == {
+        "planner": "c-plan",
+        "solver": "c-solve",
+    }
+    assert _parse_role_models(None) == {}
+    for bad in (["missing_eq"], ["=no-role"], ["no-model="]):
+        with pytest.raises(typer.BadParameter):
+            _parse_role_models(bad)
+
+    pytest.importorskip("mcp")
+    from evoswarm.mcp_server import build_mcp_server
+
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        pid = 999999
+        returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_exec(*cmd: str, **kwargs: object) -> _FakeProc:
+        del kwargs
+        captured_cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    server = build_mcp_server(registry_dir=tmp_path / "reg")
+    asyncio.run(
+        server.call_tool(
+            "start_evolve",
+            {
+                "initial_program": "a.py",
+                "evaluator": "ev.py",
+                "mode": "swarm",
+                "role_models": {"planner": "c-plan", "solver": "c-solve"},
+                "synthesizer_base_url": "http://synth.local/v1",
+                "out_dir": str(tmp_path / "out"),
+            },
+        )
+    )
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "--synthesizer-base-url" in cmd
+    assert "http://synth.local/v1" in cmd
+    assert "planner=c-plan" in cmd
+    assert "solver=c-solve" in cmd

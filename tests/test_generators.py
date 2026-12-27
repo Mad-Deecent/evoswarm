@@ -476,3 +476,69 @@ def test_build_agent_task_prompt_requires_live_board_post() -> None:
     )
     assert "REQUIRED after your first verification" in p
     assert "board.py post" in p
+
+
+@pytest.mark.asyncio
+async def test_swarm_role_models_and_custom_cartridge_roles() -> None:
+    seed = "def f():\n    return 1\n"
+    seen_models: dict[str, str] = {}
+
+    def _sb_factory(sid: str) -> _FakeSandbox:
+        class _CapSB(_FakeSandbox):
+            async def exec(
+                self,
+                command: str,
+                cwd: str | None = None,
+                env: dict[str, str] | None = None,
+                timeout_sec: int | None = None,
+            ) -> SandboxExecResult:
+                if "models.json" in command:
+                    for name in ("m-ref", "m-exp", "m-crit", "c-plan", "c-solve", "c-ver"):
+                        if name in command:
+                            seen_models[sid] = name
+                return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec)
+
+        return _CapSB("def f():\n    return 2\n", "HYPOTHESIS: h\nCHANGE: c")
+
+    # 1. Default roles with per-role model overrides.
+    s1 = SwarmLLM(
+        model="default-m",
+        api_base="http://router.local/v1",
+        program_filename="sol.py",
+        seed_code=seed,
+        sandbox_backend="local",
+        role_models={"refiner": "m-ref", "explorer": "m-exp", "critic": "m-crit"},
+        sandbox_factory=_sb_factory,
+        synthesizer=_StubLLM("```python\ndef f():\n    return 9\n```"),
+        select_best=False,
+    )
+    await s1.generate("improve sol.py")
+    assert any("refiner" in k and v == "m-ref" for k, v in seen_models.items())
+    assert any("explorer" in k and v == "m-exp" for k, v in seen_models.items())
+    assert any("critic" in k and v == "m-crit" for k, v in seen_models.items())
+
+    # 2. Custom wsp-evolve/Legion roles (planner/solver/verifier) + separate synth endpoint.
+    seen_models.clear()
+    s2 = SwarmLLM(
+        model="default-m",
+        api_base="http://lora.local/v1",
+        api_key="lora-key",
+        synthesizer_model="synth-strong",
+        synthesizer_base_url="http://127.0.0.1:4321/route/synthesizer/v1",
+        synthesizer_api_key="should-stay-empty-on-route",
+        program_filename="sol.py",
+        seed_code=seed,
+        sandbox_backend="local",
+        role_models={"planner": "c-plan", "solver": "c-solve", "verifier": "c-ver"},
+        sandbox_factory=_sb_factory,
+        select_best=False,
+    )
+    assert [r for r, _ in s2.roles] == ["planner", "solver", "verifier"]
+    assert s2._synthesizer.model == "synth-strong"  # type: ignore[attr-defined]
+    assert s2._synthesizer.api_base == "http://127.0.0.1:4321/route/synthesizer/v1"  # type: ignore[attr-defined]
+    assert s2._synthesizer.api_key == "EMPTY"  # type: ignore[attr-defined]
+    s2._synthesizer = _StubLLM("```python\ndef f():\n    return 10\n```")
+    await s2.generate("improve sol.py")
+    assert any("planner" in k and v == "c-plan" for k, v in seen_models.items())
+    assert any("solver" in k and v == "c-solve" for k, v in seen_models.items())
+    assert any("verifier" in k and v == "c-ver" for k, v in seen_models.items())
