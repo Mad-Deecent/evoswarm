@@ -351,9 +351,12 @@ async def run_pi_sandbox_once(
         models_path = posixpath.join(pi_home, ".pi", "agent", "models.json")
         ext_root = posixpath.join(pi_home, ".pi", "agent", "extensions")
 
-        target_url = llm_base_url or (
-            kwargs.get("actor_router_host") or DEFAULT_ACTOR_ROUTER_HOST
-        )
+        if sandbox_backend == "substrate":
+            target_url = str(kwargs.get("actor_router_host") or DEFAULT_ACTOR_ROUTER_HOST)
+        else:
+            target_url = llm_base_url or (
+                kwargs.get("actor_router_host") or DEFAULT_ACTOR_ROUTER_HOST
+            )
         translated_llm = sandbox.host_url(target_url)
         models_json = json.dumps(
             build_models_json(

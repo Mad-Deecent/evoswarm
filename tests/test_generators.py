@@ -307,3 +307,24 @@ async def test_swarm_competitive_selection_beats_bad_synthesis() -> None:
     assert swarm2.last_selection is not None
     assert swarm2.last_selection["winner"] == "synthesizer"
     assert swarm2.last_selection["synth_beat_best_individual"] is True
+
+
+@pytest.mark.asyncio
+async def test_substrate_pi_always_routes_to_actor_router_host() -> None:
+    from evoswarm.generators.pi_agent import run_pi_sandbox_once
+
+    sb = _FakeSandbox("x = 2\n")
+    await run_pi_sandbox_once(
+        session_id="sub-route-test",
+        start_code="x = 1\n",
+        task_prompt="improve",
+        model="test-model",
+        program_filename="sol.py",
+        sandbox_backend="substrate",
+        sandbox_kwargs={"actor_router_host": "router.internal"},
+        llm_base_url="http://127.0.0.1:12345/v1",
+        sandbox_factory=lambda _sid: sb,
+    )
+    setup_cmd = sb.commands[0]
+    assert "http://router.internal/v1" in setup_cmd
+    assert "127.0.0.1:12345" not in setup_cmd
