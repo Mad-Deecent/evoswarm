@@ -382,7 +382,10 @@ async def run_pi_sandbox_once(
         ext_root = posixpath.join(pi_home, ".pi", "agent", "extensions")
 
         if sandbox_backend == "substrate":
-            target_url = str(kwargs.get("actor_router_host") or DEFAULT_ACTOR_ROUTER_HOST)
+            if kwargs.get("proxy_advertise_host") and llm_base_url:
+                target_url = llm_base_url
+            else:
+                target_url = str(kwargs.get("actor_router_host") or DEFAULT_ACTOR_ROUTER_HOST)
         else:
             target_url = llm_base_url or (
                 kwargs.get("actor_router_host") or DEFAULT_ACTOR_ROUTER_HOST

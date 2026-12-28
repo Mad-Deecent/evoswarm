@@ -159,7 +159,7 @@ Example MCP client config (Claude Code, Cursor, Codex, Antigravity):
 | `docker` | Safer container isolation | Docker Desktop or Podman |
 | `substrate` | Large-scale gVisor sandboxes with actor JWTs | Set `EVOSWARM_ATESPACE` and `EVOSWARM_ACTOR_ROUTER_HOST` |
 
-`evoswarm evolve --sandbox substrate` works standalone out of the box. Using `environment.backend: substrate` inside `legion launch` currently requires the `Mad-Deecent/legion` fork (`feat/substrate-environment`) until upstream Legion adds third-party environment entry points.
+`evoswarm evolve --sandbox substrate` works standalone out of the box. Pass `--proxy-advertise-host` to route `substrate` actor LLM traffic through `HostLLMProxy` to any host-reachable upstream (local LoRA server, Ollama, or cloud API) with zero secrets inside gVisor and one shared `--max-token-budget`. Using `environment.backend: substrate` inside `legion launch` currently requires the `Mad-Deecent/legion` fork (`feat/substrate-environment`) until upstream Legion adds third-party environment entry points.
 
 ## Early Empirical Results
 

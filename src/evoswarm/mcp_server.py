@@ -296,6 +296,7 @@ def build_mcp_server(registry_dir: Path | str | None = None) -> Any:
         role_models: dict[str, str] | None = None,
         max_token_budget: int | None = None,
         msgboard: bool = False,
+        proxy_advertise_host: str = "",
         atespace: str = DEFAULT_ATESPACE,
         out_dir: str = "",
     ) -> str:
@@ -338,6 +339,8 @@ def build_mcp_server(registry_dir: Path | str | None = None) -> Any:
             cmd.extend(["--max-token-budget", str(max_token_budget)])
         if msgboard:
             cmd.append("--msgboard")
+        if proxy_advertise_host:
+            cmd.extend(["--proxy-advertise-host", proxy_advertise_host])
         rec = await _launch_subprocess(
             run_id=run_id,
             kind="evolve",

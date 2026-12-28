@@ -57,8 +57,13 @@ _LOG_TOKEN_RE = re.compile(
 )
 
 
-def _pick_free_port(start: int = 8765, end: int = 8799) -> int:
+def _pick_free_port(
+    start: int = 8765, end: int = 8799, exclude: set[int] | None = None
+) -> int:
+    blocked = exclude or set()
     for port in range(start, end + 1):
+        if port in blocked:
+            continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
@@ -336,6 +341,8 @@ def run_evolve(
     msgboard: bool = False,
     board_advertise_host: str = "",
     board_port: int = 0,
+    proxy_advertise_host: str = "",
+    proxy_port: int = 0,
     max_token_budget: int | None = None,
     run_id: str = "",
     out_dir: Path | str = "runs/evolve",
@@ -415,16 +422,26 @@ def run_evolve(
             cleanup=False,
         )
 
-    use_proxy = (mode in ("pi", "swarm") and sandbox in ("local", "docker")) or (
-        max_token_budget is not None
-    )
     clean_board_host = board_advertise_host.strip().lower().rstrip(".")
-    bind_host = (
+    clean_proxy_host = proxy_advertise_host.strip().lower().rstrip(".")
+    use_proxy = (
+        (mode in ("pi", "swarm") and sandbox in ("local", "docker"))
+        or (sandbox == "substrate" and bool(clean_proxy_host))
+        or (max_token_budget is not None)
+    )
+    board_bind_host = (
         "0.0.0.0" if (sandbox == "docker" or (msgboard and clean_board_host)) else "127.0.0.1"
     )
+    proxy_bind_host = (
+        "0.0.0.0"
+        if (sandbox == "docker" or (sandbox == "substrate" and bool(clean_proxy_host)))
+        else "127.0.0.1"
+    )
+    used_ports: set[int] = set()
     desired_board_port = int(board_port or 0)
     if msgboard and sandbox == "substrate" and clean_board_host and desired_board_port == 0:
-        desired_board_port = _pick_free_port()
+        desired_board_port = _pick_free_port(exclude=used_ports)
+        used_ports.add(desired_board_port)
     probe_cfg = OpenEvolveConfig.from_yaml(cfg_path) if cfg_path is not None else OpenEvolveConfig()
     proxy_upstream = (
         base_url
@@ -456,12 +473,13 @@ def run_evolve(
             endpoint = stack.enter_context(
                 EvoSwarmBoard(
                     out_path / "msgboard",
-                    host=bind_host,
+                    host=board_bind_host,
                     port=desired_board_port,
                 )
             )
             if sandbox == "substrate" and clean_board_host:
                 actual_port = int(urlsplit(endpoint.url).port or desired_board_port)
+                used_ports.add(actual_port)
                 sandbox_kwargs["board_advertise_host"] = clean_board_host
                 sandbox_kwargs["board_port"] = actual_port
         proxy_url = ""
@@ -469,6 +487,9 @@ def run_evolve(
         eff_synth_api_key = effective_synth_key if clean_synth_url else ""
         proxy_obj: HostLLMProxy | None = None
         if use_proxy:
+            desired_proxy_port = int(proxy_port or 0)
+            if sandbox == "substrate" and clean_proxy_host and desired_proxy_port == 0:
+                desired_proxy_port = _pick_free_port(exclude=used_ports)
             route_upstreams = (
                 {"synthesizer": (clean_synth_url, effective_synth_key)} if clean_synth_url else None
             )
@@ -476,12 +497,17 @@ def run_evolve(
                 HostLLMProxy(
                     upstream_base_url=proxy_upstream,
                     api_key=proxy_key,
-                    host=bind_host,
+                    host=proxy_bind_host,
+                    port=desired_proxy_port,
                     max_tokens_budget=max_token_budget,
                     route_upstreams=route_upstreams,
                 )
             )
             proxy_url = proxy_obj.url
+            if sandbox == "substrate" and clean_proxy_host:
+                actual_proxy_port = int(urlsplit(proxy_obj.url).port or desired_proxy_port)
+                sandbox_kwargs["proxy_advertise_host"] = clean_proxy_host
+                sandbox_kwargs["proxy_port"] = actual_proxy_port
             if clean_synth_url:
                 eff_synth_base_url = proxy_obj.url_for("synthesizer")
                 eff_synth_api_key = "EMPTY"

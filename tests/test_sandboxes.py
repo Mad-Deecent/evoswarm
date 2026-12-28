@@ -159,3 +159,57 @@ def test_substrate_run_scoped_naming_and_gc(monkeypatch: pytest.MonkeyPatch) -> 
     assert any("delete actor evoswarm-old-slot-1" in s for s in flat)
     assert not any("steady-actor" in s for s in flat)
     assert not any("evoswarm-fresh-slot-2" in s for s in flat)
+
+
+def test_substrate_proxy_and_board_port_aware_urls_and_egress() -> None:
+    sb_proxy_only = SubstrateSandbox(
+        session_id="s-proxy",
+        proxy_advertise_host="proxy.internal",
+        proxy_port=8766,
+    )
+    assert sb_proxy_only.supports_host_loopback is False
+    assert sb_proxy_only.host_url("http://127.0.0.1:8766/v1") == "http://proxy.internal:8766/v1"
+    assert sb_proxy_only.host_url("http://0.0.0.0:8766/route/synthesizer/v1") == (
+        "http://proxy.internal:8766/route/synthesizer/v1"
+    )
+    assert sb_proxy_only.host_url("https://api.openai.com/v1") == "https://api.openai.com/v1"
+
+    sb_both = SubstrateSandbox(
+        session_id="s-both",
+        board_advertise_host="board.internal",
+        board_port=8765,
+        proxy_advertise_host="proxy.internal",
+        proxy_port=8766,
+    )
+    assert sb_both.supports_host_loopback is True
+    assert sb_both.host_url("http://127.0.0.1:8765") == "http://board.internal:8765"
+    assert sb_both.host_url("http://127.0.0.1:8766/v1") == "http://proxy.internal:8766/v1"
+
+    policy = build_router_egress_policy(
+        "router.example.internal",
+        extra_http_endpoints=(("board.internal", 8765), ("proxy.internal", 8766)),
+    )
+    assert len(policy["rules"]) == 3
+    assert policy["rules"][1]["http"] == {
+        "hostnames": ["board.internal"],
+        "ports": {"numbers": [8765]},
+    }
+    assert policy["rules"][2]["http"] == {
+        "hostnames": ["proxy.internal"],
+        "ports": {"numbers": [8766]},
+    }
+
+    sb_from_factory = make_sandbox(
+        "substrate",
+        "s-fac-proxy",
+        board_advertise_host="board.internal",
+        board_port=8765,
+        proxy_advertise_host="proxy.internal",
+        proxy_port=8766,
+    )
+    assert isinstance(sb_from_factory, SubstrateSandbox)
+    assert sb_from_factory.board_advertise_host == "board.internal"
+    assert sb_from_factory.board_port == 8765
+    assert sb_from_factory.proxy_advertise_host == "proxy.internal"
+    assert sb_from_factory.proxy_port == 8766
+    assert sb_from_factory.host_url("http://127.0.0.1:8766/v1") == "http://proxy.internal:8766/v1"

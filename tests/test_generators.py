@@ -542,3 +542,86 @@ async def test_swarm_role_models_and_custom_cartridge_roles() -> None:
     assert any("planner" in k and v == "c-plan" for k, v in seen_models.items())
     assert any("solver" in k and v == "c-solve" for k, v in seen_models.items())
     assert any("verifier" in k and v == "c-ver" for k, v in seen_models.items())
+
+
+@pytest.mark.asyncio
+async def test_run_pi_sandbox_once_substrate_proxy_vs_actor_router() -> None:
+    from evoswarm.generators.pi_agent import run_pi_sandbox_once
+    from evoswarm.sandboxes.substrate import SubstrateSandbox
+
+    captured_cmds: list[str] = []
+
+    def _sb_factory(proxy_host: str, proxy_port: int) -> Any:
+        sb = SubstrateSandbox(
+            session_id="sub-proxy-test",
+            actor_router_host="router.internal",
+            proxy_advertise_host=proxy_host,
+            proxy_port=proxy_port,
+        )
+
+        class _CapSub:
+            workdir = "/workspace"
+            supports_host_loopback = sb.supports_host_loopback
+
+            def host_url(self, url: str) -> str:
+                return sb.host_url(url)
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+            async def exec(
+                self,
+                command: str,
+                cwd: str | None = None,
+                env: dict[str, str] | None = None,
+                timeout_sec: int | None = None,
+            ) -> SandboxExecResult:
+                del cwd, env, timeout_sec
+                captured_cmds.append(command)
+                if "cat " in command:
+                    return SandboxExecResult(0, "def f():\n    return 2\n", "")
+                return SandboxExecResult(0, "", "")
+
+        return _CapSub()
+
+    # With proxy_advertise_host, models.json points at the rewritten HostLLMProxy URL with apiKey EMPTY.
+    await run_pi_sandbox_once(
+        session_id="s-with-proxy",
+        start_code="def f():\n    return 1\n",
+        task_prompt="improve f",
+        model="m-test",
+        sandbox_backend="substrate",
+        sandbox_kwargs={
+            "actor_router_host": "router.internal",
+            "proxy_advertise_host": "proxy.internal",
+            "proxy_port": 8766,
+        },
+        llm_base_url="http://127.0.0.1:8766/v1",
+        llm_api_key="sk-must-not-leak",
+        sandbox_factory=lambda _sid: _sb_factory("proxy.internal", 8766),
+    )
+    setup_with_proxy = captured_cmds[0]
+    assert '"baseUrl": "http://proxy.internal:8766/v1"' in setup_with_proxy
+    assert '"apiKey": "EMPTY"' in setup_with_proxy
+    assert "sk-must-not-leak" not in setup_with_proxy
+
+    # Without proxy_advertise_host, models.json falls back to actor_router_host.
+    captured_cmds.clear()
+    await run_pi_sandbox_once(
+        session_id="s-no-proxy",
+        start_code="def f():\n    return 1\n",
+        task_prompt="improve f",
+        model="m-test",
+        sandbox_backend="substrate",
+        sandbox_kwargs={"actor_router_host": "router.internal"},
+        llm_base_url="http://127.0.0.1:8766/v1",
+        llm_api_key="sk-must-not-leak",
+        sandbox_factory=lambda _sid: _sb_factory("", 0),
+    )
+    setup_no_proxy = captured_cmds[0]
+    assert '"baseUrl": "http://router.internal/v1"' in setup_no_proxy
+    assert '"apiKey": "EMPTY"' in setup_no_proxy
+    assert "sk-must-not-leak" not in setup_no_proxy

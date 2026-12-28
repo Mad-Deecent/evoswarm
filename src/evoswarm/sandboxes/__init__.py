@@ -51,6 +51,8 @@ def make_sandbox(
             deterministic=bool(kwargs.get("deterministic", False)),
             board_advertise_host=str(kwargs.get("board_advertise_host") or ""),
             board_port=int(kwargs.get("board_port") or 0),
+            proxy_advertise_host=str(kwargs.get("proxy_advertise_host") or ""),
+            proxy_port=int(kwargs.get("proxy_port") or 0),
         )
     raise ValueError(f"Unsupported sandbox backend: {backend!r}")
 

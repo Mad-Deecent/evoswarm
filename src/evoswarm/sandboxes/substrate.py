@@ -209,6 +209,8 @@ class SubstrateSandbox:
         deterministic: bool = False,
         board_advertise_host: str = "",
         board_port: int = 0,
+        proxy_advertise_host: str = "",
+        proxy_port: int = 0,
         ate_bin: str | None = None,
         context: str | None = None,
     ) -> None:
@@ -221,6 +223,8 @@ class SubstrateSandbox:
         self.deterministic = bool(deterministic)
         self.board_advertise_host = board_advertise_host.strip().lower().rstrip(".")
         self.board_port = int(board_port or 0)
+        self.proxy_advertise_host = proxy_advertise_host.strip().lower().rstrip(".")
+        self.proxy_port = int(proxy_port or 0)
         self.supports_host_loopback = bool(self.board_advertise_host)
         self._ate_bin = ate_bin or _default_ate_bin()
         self._context = (
@@ -235,17 +239,20 @@ class SubstrateSandbox:
         self._boot_ms: float | None = None
 
     def host_url(self, url: str) -> str:
-        if not self.board_advertise_host:
-            return url
         parts = urlsplit(url)
-        if parts.hostname in ("127.0.0.1", "localhost", "0.0.0.0"):
-            netloc = (
-                f"{self.board_advertise_host}:{parts.port}"
-                if parts.port
-                else self.board_advertise_host
-            )
-            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
-        return url
+        if parts.hostname not in ("127.0.0.1", "localhost", "0.0.0.0"):
+            return url
+        adv_host = ""
+        if self.proxy_advertise_host and self.proxy_port > 0 and parts.port == self.proxy_port:
+            adv_host = self.proxy_advertise_host
+        elif self.board_advertise_host and (not self.board_port or parts.port == self.board_port):
+            adv_host = self.board_advertise_host
+        elif self.proxy_advertise_host and not self.proxy_port:
+            adv_host = self.proxy_advertise_host
+        if not adv_host:
+            return url
+        netloc = f"{adv_host}:{parts.port}" if parts.port else adv_host
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
     def _run_ate(
         self, *args: str, check: bool = True, timeout: float = 180.0
@@ -354,14 +361,16 @@ class SubstrateSandbox:
             self.session_id, run_id=self.run_id, deterministic=self.deterministic
         )
         self._actor_name = actor_name
-        extra_endpoints: tuple[tuple[str, int], ...] = (
-            ((self.board_advertise_host, self.board_port),)
-            if self.board_advertise_host and self.board_port > 0
-            else ()
-        )
+        extra: list[tuple[str, int]] = []
+        if self.board_advertise_host and self.board_port > 0:
+            extra.append((self.board_advertise_host, self.board_port))
+        if self.proxy_advertise_host and self.proxy_port > 0:
+            pair = (self.proxy_advertise_host, self.proxy_port)
+            if pair not in extra:
+                extra.append(pair)
         policy = build_router_egress_policy(
             self.actor_router_host,
-            extra_http_endpoints=extra_endpoints,
+            extra_http_endpoints=tuple(extra),
         )
         try:
             proc, port, boot_ms = await asyncio.to_thread(

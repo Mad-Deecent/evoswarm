@@ -285,3 +285,15 @@ def test_parse_role_models_and_mcp_forwarding(
     assert "http://synth.local/v1" in cmd
     assert "planner=c-plan" in cmd
     assert "solver=c-solve" in cmd
+
+
+def test_cli_evolve_help_includes_proxy_flags() -> None:
+    import re
+
+    res = runner.invoke(
+        app, ["evolve", "--help"], env={"COLUMNS": "200", "NO_COLOR": "1"}
+    )
+    assert res.exit_code == 0, res.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "--proxy-advertise-host" in plain
+    assert "--proxy-port" in plain

@@ -281,6 +281,16 @@ def evolve_cmd(
         int,
         typer.Option(help="Optional fixed TCP port for Msgboard (0 = auto-pick in 8765-8799)"),
     ] = 0,
+    proxy_advertise_host: Annotated[
+        str,
+        typer.Option(
+            help="Optional cluster/DNS hostname for routing Substrate LLM calls via HostLLMProxy"
+        ),
+    ] = "",
+    proxy_port: Annotated[
+        int,
+        typer.Option(help="Optional fixed TCP port for HostLLMProxy (0 = auto-pick in 8765-8799)"),
+    ] = 0,
     max_token_budget: Annotated[
         int | None, typer.Option(help="Optional hard token cap enforced by the host LLM proxy")
     ] = None,
@@ -320,6 +330,8 @@ def evolve_cmd(
         msgboard=msgboard,
         board_advertise_host=board_advertise_host,
         board_port=board_port,
+        proxy_advertise_host=proxy_advertise_host,
+        proxy_port=proxy_port,
         max_token_budget=max_token_budget,
         run_id=run_id,
         out_dir=out_dir,
