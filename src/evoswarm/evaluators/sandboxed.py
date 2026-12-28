@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import math
+import os
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,11 +24,101 @@ from evoswarm.sandboxes import (
     DockerSandbox,
     write_file_command,
 )
+from evoswarm.telemetry import (
+    STATUS_ERROR,
+    STATUS_OK,
+    TelemetryEmitter,
+    classify_eval_error,
+    get_cached_emitter,
+)
 
 EvalSandboxKind = Literal["docker", "substrate"]
 
 DEFAULT_FAILURE_SCORE: float = -1e9
 _RESULT_PREFIX = "EVOSWARM_EVAL:"
+_EVAL_STATE_LOCK = threading.Lock()
+_EVAL_RUN_STATE: dict[tuple[int, str], tuple[int, float | None]] = {}
+
+
+def _next_eval_cursor(run_id: str, score: float, eval_failed: bool, baseline_score: float | None) -> tuple[int, float | None]:
+    """Track per-(pid, run_id) iteration index and score delta against baseline or best-so-far."""
+    key = (os.getpid(), run_id)
+    with _EVAL_STATE_LOCK:
+        prev_iter, prev_best = _EVAL_RUN_STATE.get(key, (0, None))
+        cur_iter = prev_iter + 1
+        ref = baseline_score if baseline_score is not None else prev_best
+        score_delta: float | None = None
+        if ref is not None and math.isfinite(score) and math.isfinite(ref):
+            score_delta = score - ref
+        elif not eval_failed and math.isfinite(score):
+            score_delta = 0.0
+        new_best = prev_best
+        if not eval_failed and math.isfinite(score):
+            new_best = score if prev_best is None else max(prev_best, score)
+        _EVAL_RUN_STATE[key] = (cur_iter, new_best)
+        return cur_iter, score_delta
+
+
+def _emit_eval_span(
+    *,
+    emitter: TelemetryEmitter | None,
+    backend: str,
+    run_id: str,
+    result: EvaluationResult,
+    program_source: str,
+    wall_s: float,
+    start_ns: int,
+    end_ns: int,
+    iteration: int | None = None,
+    baseline_score: float | None = None,
+    diff_novelty: float | None = None,
+    parent_traceparent: str | None = None,
+) -> None:
+    if emitter is None:
+        return
+    eval_failed = result.artifacts.get("eval_failed") == "true"
+    raw_score = result.metrics.get("combined_score", 0.0)
+    score = float(raw_score) if isinstance(raw_score, (int, float)) and math.isfinite(float(raw_score)) else 0.0
+    error_text = result.artifacts.get("error", "") if eval_failed else ""
+    error_class = classify_eval_error(error_text, eval_failed=eval_failed)
+    candidate_sha = hashlib.sha256(program_source.encode("utf-8")).hexdigest()
+    auto_iter, score_delta = _next_eval_cursor(run_id, score, eval_failed, baseline_score)
+    eff_iter = auto_iter if iteration is None else iteration
+    novelty = diff_novelty
+    if novelty is None:
+        raw_nov = result.metrics.get("diff_novelty", result.artifacts.get("diff_novelty"))
+        if raw_nov is not None:
+            try:
+                val = float(raw_nov)
+                if math.isfinite(val):
+                    novelty = val
+            except (TypeError, ValueError):
+                pass
+    attrs: dict[str, Any] = {
+        "evoswarm.component": "evaluator",
+        "evoswarm.backend": backend,
+        "evoswarm.iter": eff_iter,
+        "score": score,
+        "eval_failed": eval_failed,
+        "error_class": error_class,
+        "candidate_sha256": candidate_sha,
+        "wall_s": round(wall_s, 4),
+    }
+    if run_id:
+        attrs["evoswarm.run_id"] = run_id
+    if score_delta is not None:
+        attrs["score_delta"] = score_delta
+    if novelty is not None:
+        attrs["diff_novelty"] = novelty
+    emitter.record_span(
+        "evoswarm.eval.candidate",
+        attributes=attrs,
+        parent_traceparent=parent_traceparent,
+        status_code=STATUS_ERROR if eval_failed else STATUS_OK,
+        error_message=error_text if eval_failed else "",
+        start_ns=start_ns,
+        end_ns=end_ns,
+    )
 
 _RUNNER_SCRIPT = """import importlib.util, json, sys, traceback, types
 
@@ -117,18 +211,61 @@ def run_evaluator_local(
     program_path: Path,
     timeout_s: float = 60.0,
     failure_score: float = DEFAULT_FAILURE_SCORE,
+    *,
+    telemetry: TelemetryEmitter | None = None,
+    events_jsonl: str | Path | None = None,
+    otlp_endpoint: str | None = None,
+    service_name: str | None = None,
+    run_id: str = "",
+    iteration: int | None = None,
+    baseline_score: float | None = None,
+    diff_novelty: float | None = None,
+    parent_traceparent: str | None = None,
 ) -> EvaluationResult:
     """Run an OpenEvolve `evaluator.py` locally in an isolated subprocess."""
+    start_ns = time.time_ns()
+    t0 = time.monotonic()
     cmd = [sys.executable, "-I", "-B", "-c", _RUNNER_SCRIPT, str(evaluator_path), str(program_path)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
-        return _parse_payload(
+        res = _parse_payload(
             proc.stdout or "", proc.stderr or "", failure_score=failure_score
         )
     except subprocess.TimeoutExpired:
-        return _failure_result(
+        res = _failure_result(
             f"evaluation timed out after {timeout_s}s", failure_score=failure_score
         )
+    wall_s = time.monotonic() - t0
+    emitter = (
+        telemetry
+        if telemetry is not None
+        else get_cached_emitter(
+            otlp_endpoint=otlp_endpoint,
+            service_name=service_name,
+            events_jsonl=events_jsonl,
+            run_id=run_id,
+        )
+    )
+    if emitter is not None:
+        try:
+            prog_src = Path(program_path).read_text(encoding="utf-8")
+        except OSError:
+            prog_src = ""
+        _emit_eval_span(
+            emitter=emitter,
+            backend="local",
+            run_id=run_id,
+            result=res,
+            program_source=prog_src,
+            wall_s=wall_s,
+            start_ns=start_ns,
+            end_ns=time.time_ns(),
+            iteration=iteration,
+            baseline_score=baseline_score,
+            diff_novelty=diff_novelty,
+            parent_traceparent=parent_traceparent,
+        )
+    return res
 
 
 def _run_in_docker(
@@ -234,8 +371,15 @@ class SandboxedEvaluator:
     fanout_bin: str = "substrate-fanout"
     feature_dimensions: tuple[str, ...] = ()
     failure_score: float = DEFAULT_FAILURE_SCORE
+    run_id: str = ""
+    events_jsonl: str = ""
+    otlp_endpoint: str = ""
+    service_name: str = ""
+    baseline_score: float | None = None
 
     def __call__(self, program_path: str) -> EvaluationResult:
+        start_ns = time.time_ns()
+        t0 = time.monotonic()
         eval_src = Path(self.evaluator_path).read_text(encoding="utf-8")
         prog_src = Path(program_path).read_text(encoding="utf-8")
         if self.backend == "docker":
@@ -262,6 +406,24 @@ class SandboxedEvaluator:
             raise ValueError(f"Unsupported eval sandbox backend: {self.backend!r}")
         for dim in self.feature_dimensions:
             res.metrics.setdefault(dim, 0.0)
+        wall_s = time.monotonic() - t0
+        emitter = get_cached_emitter(
+            otlp_endpoint=self.otlp_endpoint or None,
+            service_name=self.service_name or None,
+            events_jsonl=self.events_jsonl or None,
+            run_id=self.run_id,
+        )
+        _emit_eval_span(
+            emitter=emitter,
+            backend=self.backend,
+            run_id=self.run_id,
+            result=res,
+            program_source=prog_src,
+            wall_s=wall_s,
+            start_ns=start_ns,
+            end_ns=time.time_ns(),
+            baseline_score=self.baseline_score,
+        )
         return res
 
 

@@ -1,6 +1,7 @@
 """evoswarm — declarative entryway to Legion, Msgboard, and sandboxes, with OpenEvolve bolt-on."""
 
 from evoswarm.board import BoardEndpoint, EvoSwarmBoard
+from evoswarm.evaluators.binary_fuse import BinaryFuseEvaluator, BinaryFuseResult
 from evoswarm.evaluators.sandboxed import SandboxedEvaluator, check_evaluator_parity
 from evoswarm.evolve_bridge import build_openevolve_config, run_evolve
 from evoswarm.generators.pi_agent import PiAgentFactory, PiAgentLLM
@@ -21,8 +22,11 @@ from evoswarm.sandboxes import (
     SubstrateSandbox,
     make_sandbox,
 )
+from evoswarm.telemetry import TelemetryEmitter
 
 __all__ = [
+    "BinaryFuseEvaluator",
+    "BinaryFuseResult",
     "BoardEndpoint",
     "DockerSandbox",
     "EvoSwarmBoard",
@@ -36,6 +40,7 @@ __all__ = [
     "SubstrateSandbox",
     "SwarmFactory",
     "SwarmLLM",
+    "TelemetryEmitter",
     "VLLMOpenAIFactory",
     "VLLMOpenAILLM",
     "build_openevolve_config",
