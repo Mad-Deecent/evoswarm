@@ -188,18 +188,16 @@ Preliminary single-seed, target-budget (`150k` tokens/arm) ablation using `SmolS
 | `heilbronn_triangle` (2D geometry) | `0.0000` (`60.6k` tok) | `0.0000` (`220.7k` tok) | `0.0230`* (`101.4k` tok, `229s`) | Only `Qwen4` broke `0.0` (borderline timeout) |
 
 *\*Verified locally: `kissing_number` winners passed cleanly (`220` pts in `0.08s`; `22` pts in `<1 ms`), while `heilbronn_triangle` / `Qwen4` timed out at `60s` on independent local verification.*
-- **Upstream Legion `SmallMath` paired benchmark (`N=20` tasks, `SmolSwarm-9B`, `4` agents/task, `--no-thinking`, live `msgboard`, gVisor sandboxes):** Unlike single-file evolution, live peer-to-peer `msgboard` collaboration improved **8/20 tasks with 0 regressions** (**exact two-sided sign test `p = 0.0078`**) across `113` verified agent messages — lifting per-agent accuracy by **`+18.8 pp`** and `Vote@4` by **`+25.0 pp`** at **`2.4×`** output tokens and **`5.7×`** input tokens:
+- **Upstream Legion `SmallMath` compute-matched benchmark (`N=20` tasks, `SmolSwarm-9B`, `4` agents/task, `--no-thinking`, gVisor sandboxes; [report](docs/benchmarks/smallmath_n20_report.md) · [summary JSON](docs/benchmarks/smallmath_n20_summary.json)):** `team` (live `msgboard`) beat 1-round `parallel` on **`8/20` tasks with `0` regressions** (exact two-sided sign test `p = 0.0078`). However, adding a **compute-matched independent control (`parallel-iter`: `3` self-verification rounds, NO `msgboard`)** explained the **entire lift** while using **`17%` fewer output** and **`34%` fewer input tokens** than `team`:
 
-| Metric | `parallel` (no board) | `team` (live `msgboard`) | Delta / Test |
-| --- | :---: | :---: | --- |
-| Final agent accuracy (`N=80`/mode) | `21/80` (`26.2%`) | **`36/80` (`45.0%`)** | **`+18.8 pp`** |
-| `Vote@4` (tasks solved, `N=20`) | `7/20` (`35.0%`) | **`12/20` (`60.0%`)** | `+25.0 pp` (McNemar `p = 0.0625`, `5` vs `0`) |
-| `Pass@4` (any agent, `N=20`) | `7/20` (`35.0%`) | **`12/20` (`60.0%`)** | `+25.0 pp` (McNemar `p = 0.0625`, `5` vs `0`) |
-| Per-task wins / losses / ties | `0` | **`8`** (`12` ties) | Sign test **`p = 0.0078`** (`8` vs `0`) |
-| Output tokens (input tokens) | `247.1k` (`2.00M`) | `595.9k` (`11.46M`) | `2.4×` out (`5.7×` in), `113` board msgs |
+| Mode (`4` agents/task) | Final agent acc (`N=80`) | `Vote@4` (`N=20`) | `Pass@4` (`N=20`) | Out tok (`in tok`) | Board msgs |
+| --- | :---: | :---: | :---: | ---: | ---: |
+| `parallel` (`1` round, no board) | `21/80` (`26.2%`) | `7/20` (`35.0%`) | `7/20` (`35.0%`) | `247.1k` (`2.00M`) | `0` |
+| **`parallel-iter` (`3` self-verify rounds, no board)** | **`37/80` (`46.2%`)** | **`12/20` (`60.0%`)** | **`12/20` (`60.0%`)** | **`497.4k` (`7.52M`)** | **`0`** |
+| `team` (live `msgboard`, up to `8m`) | `36/80` (`45.0%`) | `12/20` (`60.0%`) | `12/20` (`60.0%`) | `595.9k` (`11.46M`) | `113` |
 
-*\*Paired `N=20` benchmark (`smallmath-0015`–`smallmath-0154`, final trial per agent across `4` agents/task, official Harbor offline verifier; `0` leaked actors). Five tasks flipped from `0/4` to passing `Vote@4`: `smallmath-0036` (`0/4→4/4`), `smallmath-0047` (`0/4→1/4`), `smallmath-0048` (`0/4→2/4`), `smallmath-0061` (`0/4→2/4`), and `smallmath-0063` (`0/4→2/4`); three more improved (`smallmath-0053`, `smallmath-0124`, `smallmath-0154`). Note: `team` also ran up to `8m` of iterative turns vs `1` `parallel` round, so compute-matched ablations remain future work.*
-- **Bottom line:** Single-file evolutionary optimization rewards **different models on different problem shapes** (`Qwen4-35B-A3B` on `circle_packing` & `k_module_problem`, `SmolSwarm-9B` on `kissing_number` where fast valid constructions beat slow search loops), and single-shot models beat small-model swarms on token efficiency. Multi-agent swarms + live `msgboard` earn their extra tokens on **multi-step reasoning and collaborative problem-solving** (on `N=20` Legion `SmallMath`, `team` beat `parallel` on **`8/20` tasks with `0` regressions**, `p = 0.0078`, lifting accuracy **`+18.8 pp`**) — and in evolutionary runs, always keep `--select-best` on.
+*\*Paired `N=20` benchmark (`smallmath-0015`–`smallmath-0154`, final trial per agent, official Harbor offline verifier; `0` leaked actors). `team` vs `parallel`: `8` wins / `0` losses / `12` ties (`p = 0.0078`); `Vote@4` McNemar `p = 0.0625` (`5` vs `0`). `team` vs `parallel-iter`: **`3` `team` wins / `5` `parallel-iter` wins / `12` ties** (sign test **`p = 0.7266`**); `Vote@4` tied `12/20` vs `12/20` (McNemar **`p = 1.0000`**, `3` discordant each way). Two `parallel-iter` tasks (`0039`, `0063`) hit the `1200s` cap and were cleanly reaped.*
+- **Bottom line:** Single-file evolutionary optimization rewards **different models on different problem shapes** (`Qwen4-35B-A3B` on `circle_packing` & `k_module_problem`, `SmolSwarm-9B` on `kissing_number` where fast valid constructions beat slow search loops), and compute-matched **single-shot or iterative self-verification beat peer `msgboard` chat on both benchmarks tested so far** (`circle_packing` and `SmallMath`). Live `msgboard` works reliably inside gVisor sandboxes (`113` verified posts across `20` tasks), so treat it as a tool for **distinct-subtask decomposition** rather than an automatic accuracy boost — and always keep `--select-best` on in evolutionary runs.
 
 ## Upstream Benchmarks
 
