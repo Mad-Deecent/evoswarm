@@ -608,11 +608,14 @@ def test_binary_fuse_strict_contract_validation_503_and_teardown_errors(
         def do_GET(self) -> None:
             if self.path == "/healthz":
                 status = int(case["health_status"])
-                payload = (
-                    {"ok": True, "calibration_verified": True, "measurement_sha256": "sha256:expected"}
-                    if status == 200
-                    else {"ok": False, "calibration_verified": False, "calibration_error": "hash mismatch"}
-                )
+                if case.get("health_no_sha"):
+                    payload: dict[str, Any] = {"ok": True, "calibration_verified": True}
+                else:
+                    payload = (
+                        {"ok": True, "calibration_verified": True, "measurement_sha256": "sha256:expected"}
+                        if status == 200
+                        else {"ok": False, "calibration_verified": False, "calibration_error": "hash mismatch"}
+                    )
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -674,6 +677,40 @@ def test_binary_fuse_strict_contract_validation_503_and_teardown_errors(
                     "metrics": {"correctness_passed": True},
                     "split": "train",
                 }
+            elif mode == "missing_id":
+                resp = {
+                    "raw_score": 80.0,
+                    "calibration_verified": True,
+                    "measurement_sha256": "sha256:expected",
+                    "metrics": {"correctness_passed": True},
+                    "split": "train",
+                }
+            elif mode == "missing_split":
+                resp = {
+                    "id": req["id"],
+                    "raw_score": 80.0,
+                    "calibration_verified": True,
+                    "measurement_sha256": "sha256:expected",
+                    "metrics": {"correctness_passed": True},
+                }
+            elif mode == "missing_sha":
+                resp = {
+                    "id": req["id"],
+                    "raw_score": 80.0,
+                    "calibration_verified": True,
+                    "metrics": {"correctness_passed": True},
+                    "split": "train",
+                }
+            elif mode == "inf_ratio":
+                resp = {
+                    "id": req["id"],
+                    "raw_score": 66.0,
+                    "beats_reference": True,
+                    "calibration_verified": True,
+                    "measurement_sha256": "sha256:expected",
+                    "metrics": {"correctness_passed": True, "ratio": 1e308 * 10},
+                    "split": "train",
+                }
             else:
                 resp = {
                     "id": req["id"],
@@ -725,12 +762,59 @@ def test_binary_fuse_strict_contract_validation_503_and_teardown_errors(
         telemetry=emitter,
     )
     try:
-        for bad_mode in ("empty", "uncalibrated", "nan_score", "bad_id", "bad_split", "bad_sha"):
+        for bad_mode in (
+            "empty",
+            "uncalibrated",
+            "nan_score",
+            "bad_id",
+            "bad_split",
+            "bad_sha",
+            "missing_id",
+            "missing_split",
+            "missing_sha",
+        ):
             case["mode"] = bad_mode
             res = ev.evaluate_header("// test", candidate_id=f"c-{bad_mode}")
             assert res.eval_failed is True, bad_mode
             assert res.error_class == "infra_error", bad_mode
             assert res.to_evaluation_result().metrics["combined_score"] == ev.failure_score
+
+        # Missing health measurement_sha256 also fails closed.
+        case["health_no_sha"] = True
+        case["mode"] = "valid"
+        res_hsha = ev.evaluate_header("// test", candidate_id="c-health-no-sha")
+        assert res_hsha.eval_failed is True
+        assert res_hsha.error_class == "infra_error"
+        case["health_no_sha"] = False
+
+        # Non-finite ratio is rejected and not exported.
+        case["mode"] = "inf_ratio"
+        res_inf = ev.evaluate_header("// test", candidate_id="c-inf-ratio")
+        assert res_inf.eval_failed is False
+        assert res_inf.c_vs_r_ratio is None
+        assert "c_vs_r_ratio" not in res_inf.to_evaluation_result().metrics
+        assert "ratio" not in res_inf.to_evaluation_result().metrics
+
+        # Directly constructed non-finite BinaryFuseResult still uses failure_score.
+        from evoswarm.evaluators.binary_fuse import BinaryFuseResult
+
+        direct_nan = BinaryFuseResult(
+            candidate_id="direct-nan",
+            raw_score=float("nan"),
+            beats_reference=True,
+            correctness_passed=True,
+            eval_failed=False,
+            error_class="",
+            error="",
+            status="ok",
+            wall_s=0.1,
+            candidate_sha256="abc",
+            split="train",
+            c_vs_r_ratio=float("inf"),
+        ).to_evaluation_result(failure_score=-1234.0)
+        assert direct_nan.metrics["combined_score"] == -1234.0
+        assert direct_nan.artifacts["eval_failed"] == "true"
+        assert "c_vs_r_ratio" not in direct_nan.metrics
 
         # 503 calibration failure exits immediately instead of timing out at 5s.
         case["health_status"] = 503
@@ -802,5 +886,59 @@ def test_telemetry_flush_waits_for_in_flight_export() -> None:
         emitter.close()
     finally:
         release.set()
+        _stop_server(server, thread)
+
+
+def test_telemetry_flush_waits_in_dequeue_to_in_flight_window() -> None:
+    dequeued = threading.Event()
+    release_window = threading.Event()
+    exported_count = 0
+
+    class _FastCollector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal exported_count
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            exported_count += 1
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    server, thread, port = _start_server(_FastCollector)
+    try:
+        emitter = TelemetryEmitter(
+            otlp_endpoint=f"http://127.0.0.1:{port}",
+            service_name="evoswarm-window-test",
+            batch_size=1,
+            export_timeout_s=5.0,
+            flush_interval_s=0.02,
+        )
+        hook_active = threading.Event()
+        orig_get = emitter._queue.get
+
+        def _paused_get(*args: Any, **kwargs: Any) -> Any:
+            hook_active.set()
+            item = orig_get(*args, **kwargs)
+            dequeued.set()
+            release_window.wait(timeout=5.0)
+            return item
+
+        emitter._queue.get = _paused_get  # type: ignore[method-assign]
+        assert hook_active.wait(timeout=2.0)
+        emitter.record_span("window.op")
+        assert dequeued.wait(timeout=2.0)
+        # Span is dequeued, queue is empty, and _in_flight is still 0: flush MUST still wait.
+        assert emitter._queue.empty()
+        assert emitter._in_flight == 0
+        assert emitter.flush(timeout_s=0.1) is False
+        release_window.set()
+        assert emitter.flush(timeout_s=5.0) is True
+        assert exported_count == 1
+        emitter.close()
+    finally:
+        release_window.set()
         _stop_server(server, thread)
 

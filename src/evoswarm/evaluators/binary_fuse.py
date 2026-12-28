@@ -111,7 +111,11 @@ def _extract_ratio_score(metrics: dict[str, Any]) -> float | None:
     """Extract side-by-side C vs R ratio if reported directly in ``metrics``."""
     for key in ("c_vs_r_ratio", "ratio_score", "speedup_ratio", "ratio"):
         val = metrics.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(float(val))
+        ):
             return float(val)
     cand = metrics.get("candidate_score")
     ref = metrics.get("reference_score")
@@ -120,9 +124,12 @@ def _extract_ratio_score(metrics: dict[str, Any]) -> float | None:
         and not isinstance(cand, bool)
         and isinstance(ref, (int, float))
         and not isinstance(ref, bool)
+        and math.isfinite(float(cand))
+        and math.isfinite(float(ref))
         and float(ref) > 0
     ):
-        return float(cand) / float(ref)
+        ratio = float(cand) / float(ref)
+        return ratio if math.isfinite(ratio) else None
     return None
 
 
@@ -182,22 +189,22 @@ class BinaryFuseResult:
         self, *, failure_score: float = DEFAULT_BFF_FAILURE_SCORE
     ) -> EvaluationResult:
         """Convert to an OpenEvolve ``EvaluationResult``."""
-        finite_raw = (
-            float(self.raw_score)
-            if isinstance(self.raw_score, (int, float))
+        raw_score_is_finite = (
+            isinstance(self.raw_score, (int, float))
             and not isinstance(self.raw_score, bool)
             and math.isfinite(float(self.raw_score))
-            else 0.0
         )
-        combined = failure_score if (self.eval_failed or not math.isfinite(finite_raw)) else finite_raw
+        failed = self.eval_failed or (not raw_score_is_finite)
+        finite_raw = float(self.raw_score) if raw_score_is_finite else 0.0
+        combined = failure_score if failed else finite_raw
         out_metrics: dict[str, float] = {
             "combined_score": float(combined),
             "raw_score": float(finite_raw),
-            "beats_reference": 1.0 if self.beats_reference else 0.0,
-            "correctness_passed": 1.0 if self.correctness_passed else 0.0,
-            "wall_s": float(self.wall_s),
+            "beats_reference": 1.0 if (self.beats_reference and not failed) else 0.0,
+            "correctness_passed": 1.0 if (self.correctness_passed and not failed) else 0.0,
+            "wall_s": float(self.wall_s) if math.isfinite(float(self.wall_s)) else 0.0,
         }
-        if self.c_vs_r_ratio is not None:
+        if self.c_vs_r_ratio is not None and math.isfinite(float(self.c_vs_r_ratio)):
             out_metrics["c_vs_r_ratio"] = float(self.c_vs_r_ratio)
         for k, v in self.metrics.items():
             if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
@@ -212,11 +219,13 @@ class BinaryFuseResult:
             artifacts["measurement_sha256"] = self.measurement_sha256
         if self.teardown_error:
             artifacts["teardown_error"] = self.teardown_error[:1500]
-        if self.eval_failed:
+        if failed:
             artifacts["eval_failed"] = "true"
-            artifacts["error_class"] = self.error_class
+            artifacts["error_class"] = self.error_class or "infra_error"
             if self.error:
                 artifacts["error"] = self.error[:1500]
+            elif not raw_score_is_finite:
+                artifacts["error"] = f"non-finite raw_score: {self.raw_score!r}"
         return EvaluationResult(metrics=out_metrics, artifacts=artifacts)
 
 
@@ -643,17 +652,31 @@ class BinaryFuseEvaluator:
             # Strict contract validation before accepting HTTP 200 as a valid evaluation.
             integrity_error = ""
             if http_status == 200 and not err_msg:
-                if "id" in data and str(data["id"]) != cid:
-                    integrity_error = f"response id mismatch: expected {cid!r}, got {data['id']!r}"
-                elif "split" in data and str(data["split"]) != self.split:
+                if "id" not in data or not isinstance(data["id"], str) or data["id"] != cid:
                     integrity_error = (
-                        f"response split mismatch: expected {self.split!r}, got {data['split']!r}"
+                        f"response id missing or mismatch: expected {cid!r}, got {data.get('id')!r}"
+                    )
+                elif (
+                    "split" not in data
+                    or not isinstance(data["split"], str)
+                    or data["split"] != self.split
+                ):
+                    integrity_error = (
+                        f"response split missing or mismatch: expected {self.split!r}, "
+                        f"got {data.get('split')!r}"
                     )
                 elif not calib_ok:
                     integrity_error = "calibration_not_verified"
-                elif health_sha and (not resp_sha or str(resp_sha) != str(health_sha)):
+                elif (
+                    not isinstance(health_sha, str)
+                    or not health_sha.strip()
+                    or not isinstance(resp_sha, str)
+                    or not resp_sha.strip()
+                    or resp_sha != health_sha
+                ):
                     integrity_error = (
-                        f"measurement_sha256 mismatch: health={health_sha!r}, exec={resp_sha!r}"
+                        f"measurement_sha256 missing or mismatch: "
+                        f"health={health_sha!r}, exec={resp_sha!r}"
                     )
                 elif not has_finite_score:
                     integrity_error = f"invalid or non-finite raw_score: {raw_val!r}"
