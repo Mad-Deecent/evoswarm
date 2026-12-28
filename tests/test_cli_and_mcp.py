@@ -151,6 +151,35 @@ def test_evaluator_preserves_non_numeric_string_metrics_as_artifacts(tmp_path: P
     assert err_only.artifacts["eval_failed"] == "true"
     assert err_only.artifacts["error"] == "No module named 'scipy'"
 
+    # Reserved eval_failed key in raw_metrics must not override failure semantics.
+    spoof_false = _parse_payload(
+        "EVOSWARM_EVAL:"
+        + json.dumps({"metrics": {"error": "bad", "eval_failed": "false"}, "artifacts": {}})
+    )
+    assert spoof_false.metrics == {"combined_score": DEFAULT_FAILURE_SCORE}
+    assert spoof_false.artifacts["eval_failed"] == "true"
+    assert spoof_false.artifacts["error"] == "bad"
+
+    spoof_true = _parse_payload(
+        "EVOSWARM_EVAL:"
+        + json.dumps({"metrics": {"combined_score": 1.0, "eval_failed": "true"}, "artifacts": {}})
+    )
+    assert spoof_true.metrics == {"combined_score": 1.0}
+    assert "eval_failed" not in spoof_true.artifacts
+
+    # Explicit artifact eval_failed remains preserved unchanged.
+    explicit_artifact = _parse_payload(
+        "EVOSWARM_EVAL:"
+        + json.dumps(
+            {
+                "metrics": {"combined_score": 1.0, "eval_failed": "false"},
+                "artifacts": {"eval_failed": "true"},
+            }
+        )
+    )
+    assert explicit_artifact.metrics == {"combined_score": 1.0}
+    assert explicit_artifact.artifacts["eval_failed"] == "true"
+
     prog = tmp_path / "prog.py"
     ev = tmp_path / "ev.py"
     prog.write_text("x = 1\n", encoding="utf-8")
