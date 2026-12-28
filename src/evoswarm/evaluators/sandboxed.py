@@ -99,6 +99,8 @@ def _parse_payload(
                         and math.isfinite(float(v))
                     ):
                         metrics[str(k)] = float(v)
+                    elif isinstance(v, str) and v.strip() and str(k) != "eval_failed":
+                        artifacts.setdefault(str(k), v[:1500])
                 if not metrics:
                     metrics["combined_score"] = failure_score
                     artifacts.setdefault("eval_failed", "true")
