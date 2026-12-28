@@ -378,3 +378,107 @@ def test_host_llm_proxy_multi_upstream_isolates_auth_and_shares_budget() -> None
         up_b.server_close()
         t_a.join(timeout=5)
         t_b.join(timeout=5)
+
+
+def test_host_llm_proxy_fail_closed_fallback_when_json_omits_usage() -> None:
+    class _NoUsageJSON(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps(
+                {"choices": [{"message": {"content": "x" * 90}}]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _NoUsageJSON)
+    t = threading.Thread(target=upstream.serve_forever, daemon=True)
+    t.start()
+    try:
+        with HostLLMProxy(
+            upstream_base_url=f"http://127.0.0.1:{upstream.server_address[1]}/v1",
+            max_tokens_budget=55,
+        ) as proxy:
+            r1 = httpx.post(
+                f"{proxy.url}/chat/completions",
+                json={"model": "test", "messages": [{"role": "user", "content": "hi"}]},
+                timeout=10,
+            )
+            assert r1.status_code == 200
+            stats = proxy.stats()
+            assert stats["completion_tokens"] == 30
+            assert stats["prompt_tokens"] >= 1
+            assert stats["total_tokens"] == stats["prompt_tokens"] + stats["completion_tokens"]
+
+            # Next request should be blocked because fallback charged ~42+ tokens against 55 budget.
+            r2 = httpx.post(
+                f"{proxy.url}/chat/completions",
+                json={"model": "test", "messages": [{"role": "user", "content": "y" * 60}]},
+                timeout=10,
+            )
+            assert r2.status_code == 429
+            assert proxy.stats()["blocked"] == 1
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        t.join(timeout=5)
+
+
+def test_host_llm_proxy_fail_closed_fallback_when_sse_omits_usage() -> None:
+    class _NoUsageSSE(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            chunks = [
+                'data: {"choices":[{"delta":{"content":"' + ("a" * 45) + '"}}]}\n\n',
+                'data: {"choices":[{"delta":{"reasoning_content":"' + ("b" * 45) + '"}}]}\n\n',
+                "data: [DONE]\n\n",
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for ch in chunks:
+                self.wfile.write(ch.encode("utf-8"))
+                self.wfile.flush()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _NoUsageSSE)
+    t = threading.Thread(target=upstream.serve_forever, daemon=True)
+    t.start()
+    try:
+        with HostLLMProxy(
+            upstream_base_url=f"http://127.0.0.1:{upstream.server_address[1]}/v1",
+            max_tokens_budget=55,
+        ) as proxy:
+            with httpx.stream(
+                "POST",
+                f"{proxy.url}/chat/completions",
+                json={"model": "test", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                timeout=10,
+            ) as resp:
+                assert resp.status_code == 200
+                _ = resp.read()
+            stats = proxy.stats()
+            assert stats["completion_tokens"] == 30
+            assert stats["prompt_tokens"] >= 1
+            assert stats["total_tokens"] == stats["prompt_tokens"] + stats["completion_tokens"]
+
+            r2 = httpx.post(
+                f"{proxy.url}/chat/completions",
+                json={"model": "test", "messages": [{"role": "user", "content": "z" * 60}]},
+                timeout=10,
+            )
+            assert r2.status_code == 429
+            assert proxy.stats()["blocked"] == 1
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        t.join(timeout=5)

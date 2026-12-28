@@ -167,6 +167,64 @@ class HostLLMProxy:
         usage = parsed.get("usage") if isinstance(parsed, dict) else None
         return usage if isinstance(usage, dict) and usage else None
 
+    @staticmethod
+    def _extract_sse_delta_chars(line: str) -> int:
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            return 0
+        payload = stripped[5:].strip()
+        if not payload or payload == "[DONE]":
+            return 0
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError:
+            return 0
+        if not isinstance(parsed, dict):
+            return 0
+        total = 0
+        for choice in parsed.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                for key in ("content", "reasoning_content"):
+                    val = delta.get(key)
+                    if isinstance(val, str):
+                        total += len(val)
+                tool_calls = delta.get("tool_calls")
+                if tool_calls:
+                    total += len(json.dumps(tool_calls, ensure_ascii=False))
+            elif isinstance(choice.get("text"), str):
+                total += len(choice["text"])
+        return total
+
+    @staticmethod
+    def _estimate_completion_tokens_json(data: bytes) -> int:
+        try:
+            parsed = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return max(1, len(data) // 4)
+        if not isinstance(parsed, dict):
+            return max(1, len(data) // 4)
+        total_chars = 0
+        for choice in parsed.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            msg = choice.get("message")
+            if isinstance(msg, dict):
+                for key in ("content", "reasoning_content"):
+                    val = msg.get(key)
+                    if isinstance(val, str):
+                        total_chars += len(val)
+                tool_calls = msg.get("tool_calls")
+                if tool_calls:
+                    total_chars += len(json.dumps(tool_calls, ensure_ascii=False))
+            elif isinstance(choice.get("text"), str):
+                total_chars += len(choice["text"])
+        if total_chars > 0:
+            return max(1, total_chars // 3)
+        return max(1, len(data) // 4)
+
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         proxy = self
 
@@ -202,6 +260,7 @@ class HostLLMProxy:
                             body_modified = True
 
                 reserved = 0
+                est_prompt = 0
                 if method == "POST":
                     est_prompt = proxy._estimate_prompt_tokens(parsed, body)
                     maybe_res = proxy._reserve_tokens(
@@ -240,12 +299,17 @@ class HostLLMProxy:
                     proxy._requests += 1
 
                 usage: dict[str, Any] | None = None
+                resp_status = 0
+                sse_completion_chars = 0
+                sse_raw_bytes = 0
+                json_content = b""
                 headers_sent = False
                 try:
                     with (
                         httpx.Client(timeout=proxy.timeout_s) as client,
                         client.stream(method, target, headers=headers, content=body) as resp,
                     ):
+                        resp_status = resp.status_code
                         content_type = resp.headers.get("content-type", "application/json")
                         if "text/event-stream" in content_type.lower():
                             self.send_response(resp.status_code)
@@ -253,6 +317,8 @@ class HostLLMProxy:
                             self.end_headers()
                             headers_sent = True
                             for line in resp.iter_lines():
+                                sse_raw_bytes += len(line.encode("utf-8"))
+                                sse_completion_chars += proxy._extract_sse_delta_chars(line)
                                 chunk_usage = proxy._parse_sse_usage(line)
                                 if chunk_usage is not None:
                                     usage = chunk_usage
@@ -260,6 +326,7 @@ class HostLLMProxy:
                                 self.wfile.flush()
                         else:
                             content = resp.read()
+                            json_content = content
                             if 200 <= resp.status_code < 300 and "json" in content_type.lower():
                                 usage = proxy._extract_usage_json(content)
                             self.send_response(resp.status_code)
@@ -275,6 +342,20 @@ class HostLLMProxy:
                         )
                 finally:
                     if method == "POST":
+                        if usage is None and 200 <= resp_status < 300:
+                            if sse_raw_bytes > 0:
+                                est_comp = (
+                                    max(1, sse_completion_chars // 3)
+                                    if sse_completion_chars > 0
+                                    else max(1, sse_raw_bytes // 6)
+                                )
+                            else:
+                                est_comp = proxy._estimate_completion_tokens_json(json_content)
+                            usage = {
+                                "prompt_tokens": est_prompt,
+                                "completion_tokens": est_comp,
+                                "total_tokens": est_prompt + est_comp,
+                            }
                         proxy._release_and_record(reserved, usage)
 
             def do_GET(self) -> None:
