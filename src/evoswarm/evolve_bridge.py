@@ -10,6 +10,7 @@ import re
 import socket
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -19,7 +20,7 @@ from openevolve.config import Config as OpenEvolveConfig
 from openevolve.config import LLMModelConfig
 
 from evoswarm.board import BoardEndpoint, EvoSwarmBoard
-from evoswarm.evaluators.sandboxed import EvalSandboxKind, SandboxedEvaluator
+from evoswarm.evaluators.sandboxed import EvalSandboxKind, SandboxedEvaluator, run_evaluator_local
 from evoswarm.generators.pi_agent import PiAgentFactory
 from evoswarm.generators.swarm import SwarmFactory
 from evoswarm.generators.vllm_openai import VLLMOpenAIFactory
@@ -32,8 +33,32 @@ from evoswarm.sandboxes import (
     run_prefix,
     sweep_substrate_actors,
 )
+from evoswarm.telemetry import TelemetryEmitter
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _LocalTelemetryEvaluator:
+    """Picklable wrapper emitting telemetry for local (`eval_sandbox='none'`) evaluations."""
+
+    evaluator_path: str
+    timeout_s: float
+    run_id: str
+    events_jsonl: str
+    otlp_endpoint: str
+    service_name: str
+
+    def __call__(self, program_path: str) -> Any:
+        return run_evaluator_local(
+            Path(self.evaluator_path),
+            Path(program_path),
+            timeout_s=self.timeout_s,
+            run_id=self.run_id,
+            events_jsonl=self.events_jsonl or None,
+            otlp_endpoint=self.otlp_endpoint or None,
+            service_name=self.service_name or None,
+        )
 
 EvolveMode = Literal["vllm", "pi", "swarm"]
 EvalSandboxMode = Literal["auto", "none", "docker", "substrate"]
@@ -345,6 +370,9 @@ def run_evolve(
     proxy_port: int = 0,
     max_token_budget: int | None = None,
     run_id: str = "",
+    events_jsonl: str | Path | None = None,
+    otlp_endpoint: str | None = None,
+    service_name: str | None = None,
     out_dir: Path | str = "runs/evolve",
 ) -> dict[str, Any]:
     """Run upstream OpenEvolve on any user `initial_program` + `evaluator.py`."""
@@ -355,6 +383,9 @@ def run_evolve(
     out_path.mkdir(parents=True, exist_ok=True)
     effective_eval_sandbox = resolve_eval_sandbox(sandbox, eval_sandbox)
     resolved_run_id = run_id.strip() or uuid.uuid4().hex[:8]
+    resolved_events = str(events_jsonl) if events_jsonl else os.environ.get("EVOSWARM_EVENTS_JSONL", "").strip()
+    resolved_otlp = (otlp_endpoint or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "")).strip()
+    resolved_service = (service_name or os.environ.get("OTEL_SERVICE_NAME", "evoswarm")).strip() or "evoswarm"
 
     sandbox_kwargs: dict[str, Any] = {}
     if sandbox == "docker":
@@ -412,6 +443,19 @@ def run_evolve(
                 atespace=atespace,
                 timeout_s=float(oe_cfg.evaluator.timeout or 60),
                 feature_dimensions=tuple(oe_cfg.database.feature_dimensions or ()),
+                run_id=resolved_run_id,
+                events_jsonl=resolved_events,
+                otlp_endpoint=resolved_otlp,
+                service_name=resolved_service,
+            )
+        elif resolved_events or resolved_otlp:
+            oe_eval = _LocalTelemetryEvaluator(
+                evaluator_path=str(eval_path),
+                timeout_s=float(oe_cfg.evaluator.timeout or 60),
+                run_id=resolved_run_id,
+                events_jsonl=resolved_events,
+                otlp_endpoint=resolved_otlp,
+                service_name=resolved_service,
             )
         return oe_cfg, run_evolution(
             initial_program=str(prog_path),
@@ -486,6 +530,14 @@ def run_evolve(
         eff_synth_base_url = clean_synth_url
         eff_synth_api_key = effective_synth_key if clean_synth_url else ""
         proxy_obj: HostLLMProxy | None = None
+        run_telemetry: TelemetryEmitter | None = TelemetryEmitter.from_env(
+            otlp_endpoint=resolved_otlp or None,
+            service_name=resolved_service,
+            events_jsonl=resolved_events or None,
+            run_id=resolved_run_id,
+        )
+        if run_telemetry is not None:
+            stack.enter_context(run_telemetry)
         if use_proxy:
             desired_proxy_port = int(proxy_port or 0)
             if sandbox == "substrate" and clean_proxy_host and desired_proxy_port == 0:
@@ -501,6 +553,8 @@ def run_evolve(
                     port=desired_proxy_port,
                     max_tokens_budget=max_token_budget,
                     route_upstreams=route_upstreams,
+                    telemetry=run_telemetry,
+                    run_id=resolved_run_id,
                 )
             )
             proxy_url = proxy_obj.url
