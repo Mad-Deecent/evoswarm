@@ -188,7 +188,19 @@ Preliminary single-seed, target-budget (`150k` tokens/arm) ablation using `SmolS
 | `heilbronn_triangle` (2D geometry) | `0.0000` (`60.6k` tok) | `0.0000` (`220.7k` tok) | `0.0230`* (`101.4k` tok, `229s`) | Only `Qwen4` broke `0.0` (borderline timeout) |
 
 *\*Verified locally: `kissing_number` winners passed cleanly (`220` pts in `0.08s`; `22` pts in `<1 ms`), while `heilbronn_triangle` / `Qwen4` timed out at `60s` on independent local verification.*
-- **Bottom line:** Single-file evolutionary optimization rewards **different models on different problem shapes** (`Qwen4-35B-A3B` on `circle_packing` & `k_module_problem`, `SmolSwarm-9B` on `kissing_number` where fast valid constructions beat slow search loops). Save multi-agent swarms + live `msgboard` for **longer-horizon, multi-subtask problems** where specialists decompose distinct components — and always keep `--select-best` on.
+- **Upstream Legion `SmallMath` paired benchmark (`SmolSwarm-9B`, `4` agents/task, `--no-thinking`, live `msgboard`, gVisor sandboxes):** Unlike single-file evolution, live peer-to-peer `msgboard` collaboration lifted accuracy by **+20.0 pp** (`7/20` → `11/20` final agent trials; `Vote@4` and `Pass@4` `2/5` → `3/5`) across `34` verified agent messages, flipping `smallmath-0036` from **`0/4` to `4/4`** via `@mention` peer verification — at **2.1×** output tokens (`141.2k` vs `66.4k`) and **4.7×** input tokens (`2.77M` vs `0.59M`):
+
+| Task | `parallel` (no board) | `team` (live `msgboard`) | Agent board msgs | Output tokens (`parallel` → `team`) |
+| --- | :---: | :---: | ---: | ---: |
+| `smallmath-0015` | `0/4` | `0/4` | `14` | `8.4k` → `20.6k` |
+| `smallmath-0030` | `4/4` | `4/4` | `6` | `8.0k` → `17.5k` |
+| `smallmath-0032` | `3/4` | `3/4` | `4` | `8.0k` → `11.3k` |
+| `smallmath-0036` | `0/4` | **`4/4`** | `7` | `17.1k` → `41.0k` |
+| `smallmath-0037` | `0/4` | `0/4` | `3` | `24.8k` → `50.8k` |
+| **Total (`N=20` agents)** | **`7/20` (`35.0%`) · `Vote@4 2/5`** | **`11/20` (`55.0%`, `+20.0 pp`) · `Vote@4 3/5`** | **`34`** | **`66.4k` → `141.2k` (`2.1×`)** |
+
+*\*Paired `N=5` pilot (final trial per agent across `4` agents/task; official Harbor offline verifier). The `+20 pp` lift comes from one flipped task (`smallmath-0036`, where agents converged on the divisibility-chain solution over `#general`); scaling to `N=20–30` tasks is needed for statistical power.*
+- **Bottom line:** Single-file evolutionary optimization rewards **different models on different problem shapes** (`Qwen4-35B-A3B` on `circle_packing` & `k_module_problem`, `SmolSwarm-9B` on `kissing_number` where fast valid constructions beat slow search loops), and single-shot models beat small-model swarms on token efficiency. Multi-agent swarms + live `msgboard` earn their extra tokens on **multi-step reasoning and collaborative problem-solving** (like Legion `SmallMath`, where peer cross-checking flipped `0/4` → `4/4`) — and in evolutionary runs, always keep `--select-best` on.
 
 ## Upstream Benchmarks
 
