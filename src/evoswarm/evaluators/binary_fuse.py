@@ -107,28 +107,27 @@ def validate_bff_files(files: dict[str, str]) -> dict[str, str]:
     return cleaned
 
 
+def _safe_finite_float(val: Any) -> float | None:
+    """Convert non-bool int/float to a finite float, returning ``None`` on overflow or non-finite values."""
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (OverflowError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _extract_ratio_score(metrics: dict[str, Any]) -> float | None:
     """Extract side-by-side C vs R ratio if reported directly in ``metrics``."""
     for key in ("c_vs_r_ratio", "ratio_score", "speedup_ratio", "ratio"):
-        val = metrics.get(key)
-        if (
-            isinstance(val, (int, float))
-            and not isinstance(val, bool)
-            and math.isfinite(float(val))
-        ):
-            return float(val)
-    cand = metrics.get("candidate_score")
-    ref = metrics.get("reference_score")
-    if (
-        isinstance(cand, (int, float))
-        and not isinstance(cand, bool)
-        and isinstance(ref, (int, float))
-        and not isinstance(ref, bool)
-        and math.isfinite(float(cand))
-        and math.isfinite(float(ref))
-        and float(ref) > 0
-    ):
-        ratio = float(cand) / float(ref)
+        fval = _safe_finite_float(metrics.get(key))
+        if fval is not None:
+            return fval
+    cand = _safe_finite_float(metrics.get("candidate_score"))
+    ref = _safe_finite_float(metrics.get("reference_score"))
+    if cand is not None and ref is not None and ref > 0:
+        ratio = cand / ref
         return ratio if math.isfinite(ratio) else None
     return None
 
@@ -189,26 +188,26 @@ class BinaryFuseResult:
         self, *, failure_score: float = DEFAULT_BFF_FAILURE_SCORE
     ) -> EvaluationResult:
         """Convert to an OpenEvolve ``EvaluationResult``."""
-        raw_score_is_finite = (
-            isinstance(self.raw_score, (int, float))
-            and not isinstance(self.raw_score, bool)
-            and math.isfinite(float(self.raw_score))
-        )
+        finite_raw_opt = _safe_finite_float(self.raw_score)
+        raw_score_is_finite = finite_raw_opt is not None
         failed = self.eval_failed or (not raw_score_is_finite)
-        finite_raw = float(self.raw_score) if raw_score_is_finite else 0.0
+        finite_raw = finite_raw_opt if finite_raw_opt is not None else 0.0
         combined = failure_score if failed else finite_raw
+        wall_opt = _safe_finite_float(self.wall_s)
+        ratio_opt = _safe_finite_float(self.c_vs_r_ratio)
         out_metrics: dict[str, float] = {
             "combined_score": float(combined),
             "raw_score": float(finite_raw),
             "beats_reference": 1.0 if (self.beats_reference and not failed) else 0.0,
             "correctness_passed": 1.0 if (self.correctness_passed and not failed) else 0.0,
-            "wall_s": float(self.wall_s) if math.isfinite(float(self.wall_s)) else 0.0,
+            "wall_s": wall_opt if wall_opt is not None else 0.0,
         }
-        if self.c_vs_r_ratio is not None and math.isfinite(float(self.c_vs_r_ratio)):
-            out_metrics["c_vs_r_ratio"] = float(self.c_vs_r_ratio)
+        if ratio_opt is not None:
+            out_metrics["c_vs_r_ratio"] = ratio_opt
         for k, v in self.metrics.items():
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-                out_metrics.setdefault(str(k), float(v))
+            fv = _safe_finite_float(v)
+            if fv is not None:
+                out_metrics.setdefault(str(k), fv)
         artifacts: dict[str, str] = {
             "candidate_id": self.candidate_id,
             "candidate_sha256": self.candidate_sha256,
@@ -634,12 +633,9 @@ class BinaryFuseEvaluator:
                 data = {"error": "invalid_response_body"}
             metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
             raw_val = data.get("raw_score")
-            has_finite_score = (
-                isinstance(raw_val, (int, float))
-                and not isinstance(raw_val, bool)
-                and math.isfinite(float(raw_val))
-            )
-            raw_score = float(raw_val) if has_finite_score else 0.0
+            finite_raw_val = _safe_finite_float(raw_val)
+            has_finite_score = finite_raw_val is not None
+            raw_score = finite_raw_val if finite_raw_val is not None else 0.0
             beats_ref = data.get("beats_reference") is True
             err_msg = str(data.get("error") or "")
             status_msg = str(data.get("status") or "")
@@ -706,14 +702,8 @@ class BinaryFuseEvaluator:
                 if (eff_baseline is not None and has_finite_score and not eval_failed)
                 else None
             )
-            reported_wall = data.get("wall_s")
-            eff_wall = (
-                float(reported_wall)
-                if isinstance(reported_wall, (int, float))
-                and not isinstance(reported_wall, bool)
-                and math.isfinite(float(reported_wall))
-                else wall_s
-            )
+            reported_wall = _safe_finite_float(data.get("wall_s"))
+            eff_wall = reported_wall if reported_wall is not None else wall_s
             res = BinaryFuseResult(
                 candidate_id=cid,
                 raw_score=raw_score,

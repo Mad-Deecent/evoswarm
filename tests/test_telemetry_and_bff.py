@@ -816,6 +816,41 @@ def test_binary_fuse_strict_contract_validation_503_and_teardown_errors(
         assert direct_nan.artifacts["eval_failed"] == "true"
         assert "c_vs_r_ratio" not in direct_nan.metrics
 
+        # Oversized integer metrics (e.g. 10**400) never raise OverflowError.
+        huge_aux = BinaryFuseResult(
+            candidate_id="huge-aux",
+            raw_score=42.0,
+            beats_reference=False,
+            correctness_passed=True,
+            eval_failed=False,
+            error_class="",
+            error="",
+            status="ok",
+            wall_s=0.1,
+            candidate_sha256="abc",
+            split="train",
+            metrics={"aux": 10**400, "ok_metric": 3},
+        ).to_evaluation_result()
+        assert huge_aux.metrics["combined_score"] == 42.0
+        assert huge_aux.metrics["ok_metric"] == 3.0
+        assert "aux" not in huge_aux.metrics
+
+        huge_raw = BinaryFuseResult(
+            candidate_id="huge-raw",
+            raw_score=10**400,  # type: ignore[arg-type]
+            beats_reference=True,
+            correctness_passed=True,
+            eval_failed=False,
+            error_class="",
+            error="",
+            status="ok",
+            wall_s=0.1,
+            candidate_sha256="abc",
+            split="train",
+        ).to_evaluation_result(failure_score=-999.0)
+        assert huge_raw.metrics["combined_score"] == -999.0
+        assert huge_raw.artifacts["eval_failed"] == "true"
+
         # 503 calibration failure exits immediately instead of timing out at 5s.
         case["health_status"] = 503
         t0 = time.monotonic()
