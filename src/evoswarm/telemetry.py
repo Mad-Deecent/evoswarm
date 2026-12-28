@@ -387,6 +387,7 @@ class TelemetryEmitter:
         self._closed = False
 
         self._enqueued = 0
+        self._completed = 0
         self._exported = 0
         self._dropped = 0
         self._export_errors = 0
@@ -655,16 +656,18 @@ class TelemetryEmitter:
             finally:
                 with self._state_cond:
                     self._in_flight = max(0, self._in_flight - len(batch))
-                    if self._queue.empty() and self._in_flight == 0:
+                    self._completed += len(batch)
+                    if self._completed >= self._enqueued:
                         self._state_cond.notify_all()
 
     def flush(self, timeout_s: float = 5.0) -> bool:
-        """Wait up to ``timeout_s`` for queued and in-flight OTLP spans to drain."""
-        if self.otlp_endpoint is None:
+        """Wait up to ``timeout_s`` for accepted OTLP spans to finish exporting."""
+        if self.otlp_endpoint is None or self._worker is None:
             return True
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._state_cond:
-            while not self._queue.empty() or self._in_flight > 0:
+            target = self._enqueued
+            while self._completed < target:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False

@@ -597,3 +597,210 @@ def test_binary_fuse_evaluator_success_errors_timeout_and_teardown(
     assert by_id["cand-corr"]["error_class"] == "correctness_failed"
     assert by_id["cand-timeout"]["error_class"] == "timeout"
     assert by_id["cand-cto"]["error_class"] == "timeout"
+
+
+def test_binary_fuse_strict_contract_validation_503_and_teardown_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case: dict[str, Any] = {"mode": "empty", "health_status": 200, "delete_rc": 0, "proxy_wait_fail": False}
+
+    class _EdgeBFFServer(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/healthz":
+                status = int(case["health_status"])
+                payload = (
+                    {"ok": True, "calibration_verified": True, "measurement_sha256": "sha256:expected"}
+                    if status == 200
+                    else {"ok": False, "calibration_verified": False, "calibration_error": "hash mismatch"}
+                )
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            mode = case["mode"]
+            if mode == "empty":
+                resp: dict[str, Any] = {}
+            elif mode == "uncalibrated":
+                resp = {
+                    "id": req["id"],
+                    "raw_score": 80.0,
+                    "calibration_verified": False,
+                    "measurement_sha256": "sha256:expected",
+                    "metrics": {"correctness_passed": True},
+                    "split": "train",
+                }
+            elif mode == "nan_score":
+                resp = {
+                    "id": req["id"],
+                    "raw_score": "NaN",
+                    "calibration_verified": True,
+                    "measurement_sha256": "sha256:expected",
+                    "metrics": {"correctness_passed": True},
+                    "split": "train",
+                }
+            elif mode == "bad_id":
+                resp = {
+                    "id": "other-cand",
+                    "raw_score": 80.0,
+                    "calibration_verified": True,
+                    "measurement_sha256": "sha256:expected",
+                    "metrics": {"correctness_passed": True},
+                    "split": "train",
+                }
+            elif mode == "bad_split":
+                resp = {
+                    "id": req["id"],
+                    "raw_score": 80.0,
+                    "calibration_verified": True,
+                    "measurement_sha256": "sha256:expected",
+                    "metrics": {"correctness_passed": True},
+                    "split": "final",
+                }
+            elif mode == "bad_sha":
+                resp = {
+                    "id": req["id"],
+                    "raw_score": 80.0,
+                    "calibration_verified": True,
+                    "measurement_sha256": "sha256:wrong",
+                    "metrics": {"correctness_passed": True},
+                    "split": "train",
+                }
+            else:
+                resp = {
+                    "id": req["id"],
+                    "raw_score": 66.0,
+                    "beats_reference": True,
+                    "calibration_verified": True,
+                    "measurement_sha256": "sha256:expected",
+                    "metrics": {"correctness_passed": True},
+                    "split": "train",
+                }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    class _StubbornProxyProc(_FakeProxyProc):
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            if case["proxy_wait_fail"]:
+                raise subprocess.TimeoutExpired(cmd=["mock-proxy"], timeout=5)
+            return 0
+
+    server, thread, port = _start_server(_EdgeBFFServer)
+    ate_calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        ate_calls.append(cmd)
+        if "delete" in cmd and int(case["delete_rc"]) != 0:
+            return subprocess.CompletedProcess(cmd, int(case["delete_rc"]), stdout="", stderr="delete denied")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "Popen", lambda _cmd, **_kw: _StubbornProxyProc(port))
+
+    events_path = tmp_path / "edge_events.jsonl"
+    emitter = TelemetryEmitter(events_jsonl=events_path, run_id="run-edge")
+    ev = BinaryFuseEvaluator(
+        atespace="demo-space",
+        kubectl_ate_bin="mock-kubectl-ate",
+        startup_timeout_s=5.0,
+        timeout_s=10.0,
+        split="train",
+        run_id="run-edge",
+        telemetry=emitter,
+    )
+    try:
+        for bad_mode in ("empty", "uncalibrated", "nan_score", "bad_id", "bad_split", "bad_sha"):
+            case["mode"] = bad_mode
+            res = ev.evaluate_header("// test", candidate_id=f"c-{bad_mode}")
+            assert res.eval_failed is True, bad_mode
+            assert res.error_class == "infra_error", bad_mode
+            assert res.to_evaluation_result().metrics["combined_score"] == ev.failure_score
+
+        # 503 calibration failure exits immediately instead of timing out at 5s.
+        case["health_status"] = 503
+        t0 = time.monotonic()
+        res_503 = ev.evaluate_header("// test", candidate_id="c-503")
+        elapsed = time.monotonic() - t0
+        assert res_503.eval_failed is True
+        assert res_503.error_class == "infra_error"
+        assert "calibration_not_verified" in res_503.error
+        assert elapsed < 2.0
+
+        # Nonzero delete exit code and stubborn proxy wait() timeout still surface teardown_error.
+        case["health_status"] = 200
+        case["mode"] = "valid"
+        case["delete_rc"] = 1
+        case["proxy_wait_fail"] = True
+        res_td = ev.evaluate_header("// test", candidate_id="c-td-fail")
+        assert res_td.eval_failed is False
+        assert "delete denied" in res_td.teardown_error
+        assert any("delete" in c and res_td.actor_name in c for c in ate_calls)
+    finally:
+        emitter.close()
+        _stop_server(server, thread)
+
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    td_event = next(e for e in events if e["evoswarm.candidate_id"] == "c-td-fail")
+    assert td_event["teardown_failed"] is True
+    assert "delete denied" in td_event["teardown_error"]
+
+
+def test_telemetry_flush_waits_for_in_flight_export() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    exported_count = 0
+
+    class _SlowCollector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal exported_count
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            entered.set()
+            release.wait(timeout=5.0)
+            exported_count += 1
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    server, thread, port = _start_server(_SlowCollector)
+    try:
+        emitter = TelemetryEmitter(
+            otlp_endpoint=f"http://127.0.0.1:{port}",
+            service_name="evoswarm-flush-test",
+            batch_size=1,
+            export_timeout_s=5.0,
+            flush_interval_s=0.02,
+        )
+        emitter.record_span("slow.op")
+        assert entered.wait(timeout=2.0)
+        # While HTTP POST is still blocked, flush(timeout_s=0.1) MUST return False.
+        assert emitter.flush(timeout_s=0.1) is False
+        assert exported_count == 0
+        release.set()
+        assert emitter.flush(timeout_s=5.0) is True
+        assert exported_count == 1
+        assert emitter.stats()["exported"] == 1
+        emitter.close()
+    finally:
+        release.set()
+        _stop_server(server, thread)
+

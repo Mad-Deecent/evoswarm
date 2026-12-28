@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 import os
 import re
 import select
@@ -47,6 +49,12 @@ ALLOWED_BFF_FILES = frozenset({"binaryfusefilter.h", "xorfilter.h"})
 MAX_BFF_FILE_BYTES = 512 * 1024
 MAX_BFF_TOTAL_BYTES = 1024 * 1024
 _PROXY_READY_RE = re.compile(rb"Proxying 127\.0\.0\.1:(\d+) ->")
+logger = logging.getLogger(__name__)
+
+
+def _is_not_found_error(detail: str) -> bool:
+    low = (detail or "").lower()
+    return "not found" in low or "notfound" in low or "does not exist" in low
 
 
 def _default_kubectl_ate_bin() -> str:
@@ -168,15 +176,23 @@ class BinaryFuseResult:
     score_delta: float | None = None
     c_vs_r_ratio: float | None = None
     http_status: int | None = None
+    teardown_error: str = ""
 
     def to_evaluation_result(
         self, *, failure_score: float = DEFAULT_BFF_FAILURE_SCORE
     ) -> EvaluationResult:
         """Convert to an OpenEvolve ``EvaluationResult``."""
-        combined = failure_score if self.eval_failed else self.raw_score
+        finite_raw = (
+            float(self.raw_score)
+            if isinstance(self.raw_score, (int, float))
+            and not isinstance(self.raw_score, bool)
+            and math.isfinite(float(self.raw_score))
+            else 0.0
+        )
+        combined = failure_score if (self.eval_failed or not math.isfinite(finite_raw)) else finite_raw
         out_metrics: dict[str, float] = {
             "combined_score": float(combined),
-            "raw_score": float(self.raw_score),
+            "raw_score": float(finite_raw),
             "beats_reference": 1.0 if self.beats_reference else 0.0,
             "correctness_passed": 1.0 if self.correctness_passed else 0.0,
             "wall_s": float(self.wall_s),
@@ -184,7 +200,7 @@ class BinaryFuseResult:
         if self.c_vs_r_ratio is not None:
             out_metrics["c_vs_r_ratio"] = float(self.c_vs_r_ratio)
         for k, v in self.metrics.items():
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
                 out_metrics.setdefault(str(k), float(v))
         artifacts: dict[str, str] = {
             "candidate_id": self.candidate_id,
@@ -194,6 +210,8 @@ class BinaryFuseResult:
         }
         if self.measurement_sha256:
             artifacts["measurement_sha256"] = self.measurement_sha256
+        if self.teardown_error:
+            artifacts["teardown_error"] = self.teardown_error[:1500]
         if self.eval_failed:
             artifacts["eval_failed"] = "true"
             artifacts["error_class"] = self.error_class
@@ -348,20 +366,35 @@ class BinaryFuseEvaluator:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait(timeout=5)
-        except OSError:
-            pass
+                try:
+                    proc.wait(timeout=5)
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    logger.warning("kubectl-ate proxy did not exit after kill: %s", exc)
+        except OSError as exc:
+            logger.warning("failed stopping kubectl-ate proxy: %s", exc)
 
-    def _teardown_actor(self, actor_name: str) -> None:
-        for args in (
-            ("suspend", "actor", actor_name, "-a", self.atespace, "--mode=sync"),
-            ("delete", "actor", actor_name, "-a", self.atespace),
+    def _teardown_actor(self, actor_name: str, *, allow_not_found: bool = False) -> str:
+        errors: list[str] = []
+        for action, args in (
+            ("suspend", ("suspend", "actor", actor_name, "-a", self.atespace, "--mode=sync")),
+            ("delete", ("delete", "actor", actor_name, "-a", self.atespace)),
         ):
             try:
-                self._run_ate(*args, check=False, timeout_s=self.teardown_timeout_s)
-            except (subprocess.SubprocessError, OSError):
-                # Best-effort teardown so suspend failure never skips delete.
-                continue
+                proc = self._run_ate(*args, check=False, timeout_s=self.teardown_timeout_s)
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip()
+                    if allow_not_found and _is_not_found_error(detail):
+                        continue
+                    msg = f"{action} actor {actor_name} failed (rc={proc.returncode}): {detail}"
+                    if action == "delete":
+                        errors.append(msg)
+                    logger.warning(msg)
+            except (subprocess.SubprocessError, OSError) as exc:
+                msg = f"{action} actor {actor_name} raised {type(exc).__name__}: {exc}"
+                if action == "delete":
+                    errors.append(msg)
+                logger.warning(msg)
+        return "; ".join(errors)
 
     def _wait_healthz(self, port: int, *, timeout_s: float) -> dict[str, Any]:
         url = f"http://127.0.0.1:{port}/healthz"
@@ -373,11 +406,23 @@ class BinaryFuseEvaluator:
                 with urllib.request.urlopen(url, timeout=remaining) as resp:
                     raw = resp.read()
                     data = json.loads(raw.decode("utf-8"))
-                    if resp.status == 200 and data.get("calibration_verified"):
+                    if resp.status == 200 and data.get("calibration_verified") is True:
                         return data
                     last_err = str(data.get("calibration_error") or f"status={resp.status}")
-                    if resp.status == 503 and data.get("calibration_error"):
+                    if data.get("calibration_verified") is False and data.get("calibration_error"):
                         raise RuntimeError(f"calibration_not_verified: {last_err}")
+            except urllib.error.HTTPError as exc:
+                raw = exc.read()
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    data = {}
+                err_detail = str(data.get("calibration_error") or data.get("error") or f"status={exc.code}")
+                last_err = err_detail
+                if exc.code == 503 and (
+                    data.get("calibration_verified") is False or data.get("calibration_error")
+                ):
+                    raise RuntimeError(f"calibration_not_verified: {err_detail}") from exc
             except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
                 last_err = str(exc)
             time.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
@@ -459,6 +504,9 @@ class BinaryFuseEvaluator:
             attrs["evoswarm.profile"] = self.profile
         if result.http_status is not None:
             attrs["http.status_code"] = result.http_status
+        if result.teardown_error:
+            attrs["teardown_error"] = result.teardown_error[:1000]
+            attrs["teardown_failed"] = True
         emitter.record_span(
             "evoswarm.eval.binary_fuse",
             attributes=attrs,
@@ -519,7 +567,9 @@ class BinaryFuseEvaluator:
         cand_sha = _candidate_sha256(clean_files)
         actor_name = _make_actor_name(cid, run_id=self.run_id)
         actor_attempted = False
+        actor_created = False
         proxy_proc: subprocess.Popen[bytes] | None = None
+        teardown_error = ""
         deadline = t0 + self.timeout_s
         http_status: int | None = None
 
@@ -542,6 +592,7 @@ class BinaryFuseEvaluator:
                 check=True,
                 timeout_s=max(1.0, deadline - time.monotonic()),
             )
+            actor_created = True
             self._run_ate(
                 "resume",
                 "actor",
@@ -570,33 +621,74 @@ class BinaryFuseEvaluator:
             http_status, data = self._post_exec(port, payload, timeout_s=remaining)
             wall_s = round(time.monotonic() - t0, 3)
 
+            if not isinstance(data, dict):
+                data = {"error": "invalid_response_body"}
             metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
-            raw_score = float(data.get("raw_score", 0.0) or 0.0)
-            beats_ref = bool(data.get("beats_reference", False))
+            raw_val = data.get("raw_score")
+            has_finite_score = (
+                isinstance(raw_val, (int, float))
+                and not isinstance(raw_val, bool)
+                and math.isfinite(float(raw_val))
+            )
+            raw_score = float(raw_val) if has_finite_score else 0.0
+            beats_ref = data.get("beats_reference") is True
             err_msg = str(data.get("error") or "")
             status_msg = str(data.get("status") or "")
-            calib_ok = bool(data.get("calibration_verified", health.get("calibration_verified", False)))
-            meas_sha = data.get("measurement_sha256") or health.get("measurement_sha256")
-            if "correctness_passed" in metrics:
-                correctness_passed = bool(metrics["correctness_passed"])
-            else:
-                correctness_passed = (http_status == 200) and not err_msg
-            eval_failed = (http_status != 200) or bool(err_msg) or (not correctness_passed)
-            error_class = (
-                _classify_bff_error(
+            calib_ok = data.get("calibration_verified") is True
+            health_sha = health.get("measurement_sha256")
+            resp_sha = data.get("measurement_sha256")
+            meas_sha = resp_sha if resp_sha is not None else health_sha
+            correctness_passed = metrics.get("correctness_passed") is True
+
+            # Strict contract validation before accepting HTTP 200 as a valid evaluation.
+            integrity_error = ""
+            if http_status == 200 and not err_msg:
+                if "id" in data and str(data["id"]) != cid:
+                    integrity_error = f"response id mismatch: expected {cid!r}, got {data['id']!r}"
+                elif "split" in data and str(data["split"]) != self.split:
+                    integrity_error = (
+                        f"response split mismatch: expected {self.split!r}, got {data['split']!r}"
+                    )
+                elif not calib_ok:
+                    integrity_error = "calibration_not_verified"
+                elif health_sha and (not resp_sha or str(resp_sha) != str(health_sha)):
+                    integrity_error = (
+                        f"measurement_sha256 mismatch: health={health_sha!r}, exec={resp_sha!r}"
+                    )
+                elif not has_finite_score:
+                    integrity_error = f"invalid or non-finite raw_score: {raw_val!r}"
+            if integrity_error:
+                err_msg = integrity_error
+
+            eval_failed = (
+                (http_status != 200)
+                or bool(err_msg)
+                or (not calib_ok)
+                or (not has_finite_score)
+                or (not correctness_passed)
+            )
+            if integrity_error:
+                error_class = "infra_error"
+            elif eval_failed:
+                error_class = _classify_bff_error(
                     http_status=http_status,
                     error=err_msg,
                     status_msg=status_msg,
                     correctness_passed=correctness_passed,
                 )
-                if eval_failed
-                else ""
+            else:
+                error_class = ""
+            score_delta = (
+                (raw_score - eff_baseline)
+                if (eff_baseline is not None and has_finite_score and not eval_failed)
+                else None
             )
-            score_delta = (raw_score - eff_baseline) if eff_baseline is not None else None
             reported_wall = data.get("wall_s")
             eff_wall = (
                 float(reported_wall)
-                if isinstance(reported_wall, (int, float)) and not isinstance(reported_wall, bool)
+                if isinstance(reported_wall, (int, float))
+                and not isinstance(reported_wall, bool)
+                and math.isfinite(float(reported_wall))
                 else wall_s
             )
             res = BinaryFuseResult(
@@ -654,10 +746,19 @@ class BinaryFuseEvaluator:
                 http_status=http_status,
             )
         finally:
-            if proxy_proc is not None:
-                self._stop_proxy(proxy_proc)
-            if actor_attempted:
-                self._teardown_actor(actor_name)
+            try:
+                if proxy_proc is not None:
+                    self._stop_proxy(proxy_proc)
+            finally:
+                if actor_attempted:
+                    teardown_error = self._teardown_actor(
+                        actor_name, allow_not_found=not actor_created
+                    )
+
+        if teardown_error:
+            from dataclasses import replace
+
+            res = replace(res, teardown_error=teardown_error)
 
         self._emit_result(
             res,
