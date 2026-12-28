@@ -199,6 +199,8 @@ Preliminary single-seed, target-budget (`150k` tokens/arm) ablation using `SmolS
 *\*Paired `N=20` benchmark (`smallmath-0015`–`smallmath-0154`, final trial per agent, official Harbor offline verifier; `0` leaked actors). `team` vs `parallel`: `8` wins / `0` losses / `12` ties (`p = 0.0078`); `Vote@4` McNemar `p = 0.0625` (`5` vs `0`). `team` vs `parallel-iter`: **`3` `team` wins / `5` `parallel-iter` wins / `12` ties** (sign test **`p = 0.7266`**); `Vote@4` tied `12/20` vs `12/20` (McNemar **`p = 1.0000`**, `3` discordant each way). Two `parallel-iter` tasks (`0039`, `0063`) hit the `1200s` cap and were cleanly reaped.*
 - **Arm I — 2×2 Factorial (`{base vs oe-r16}` × `{independent vs collaborative}`, `N=30` Python verification tasks, `3` agents × up to `2` rounds, `T=0.6`, `max_tokens=2048`, unpenalized; [summary JSON](docs/benchmarks/arm_i_factorial_summary.json)):** Isolated whether a zero-training LoRA cartridge (`oe-r16` on `R1-Distill-Qwen-1.5B`) interacts with shared Round-1 peer notes:
 
+![Arm I 2x2 Factorial and Arm J Role-Specialization Results](docs/assets/arm-i-j-factorial.svg)
+
 | Cell | Model | Collab | R1 Acc | Final Agent Acc | `Pass@3` | `Vote@3` | GPU s / Vote Solve | Total Tokens |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
 | `A_base_indep` | `r1-distill-1.5b` | No | `23.3%` | `31.1%` (`28/90`) | `17/30` (`56.7%`) | `8/30` (`26.7%`) | `286.2s` | `281,631` |

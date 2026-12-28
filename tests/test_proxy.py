@@ -98,6 +98,7 @@ def test_docs_svg_assets_are_valid_and_script_free() -> None:
         "swarm-selection.svg",
         "ablation-results.svg",
         "causal-matrix.svg",
+        "arm-i-j-factorial.svg",
     ):
         path = assets_dir / name
         assert path.exists(), f"missing {path}"
