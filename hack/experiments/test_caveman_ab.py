@@ -72,3 +72,18 @@ def test_config_sha256_and_worker_independent_seed() -> None:
     assert cab.canonical_config_sha256(c1) != cab.canonical_config_sha256(c3)
     assert cab.compute_attempt_seed(311000, 4) == cab.compute_attempt_seed(311000, 4)
     assert cab.compute_attempt_seed(311000, 4) != cab.compute_attempt_seed(311000, 5)
+
+
+def test_config_sha256_covers_input_content_hashes() -> None:
+    base = {
+        "task_name": "circle_packing",
+        "initial_program_sha256": "aaa",
+        "evaluator_sha256": "bbb",
+        "standard_prompt_sha256": "ccc",
+        "stock_baseline_score": 0.371827,
+    }
+    h0 = cab.canonical_config_sha256(base)
+    for k in ("initial_program_sha256", "evaluator_sha256", "standard_prompt_sha256", "stock_baseline_score"):
+        mut = dict(base)
+        mut[k] = "changed" if k != "stock_baseline_score" else 0.50
+        assert cab.canonical_config_sha256(mut) != h0, f"Hash ignored {k}"

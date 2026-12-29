@@ -442,11 +442,18 @@ def main() -> int:
     init_code = (task_dir / "initial_program.py").read_text(encoding="utf-8")
     eval_src = (task_dir / "evaluator.py").read_text(encoding="utf-8")
 
+    init_sha = hashlib.sha256(init_code.encode("utf-8")).hexdigest()
+    eval_sha = hashlib.sha256(eval_src.encode("utf-8")).hexdigest()
+    std_prompt_sha = hashlib.sha256(build_system_prompt("standard").encode("utf-8")).hexdigest()
     schedule = build_schedule(order_seed=args.order_seed, n_pairs=args.n_pairs, pair_base_seeds=PAIR_BASE_SEEDS[: args.n_pairs])
     prereg = {
         "schema": "wsp-caveman-cot-ab/v1",
         "frozen_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "task_name": "circle_packing",
+        "initial_program_sha256": init_sha,
+        "evaluator_sha256": eval_sha,
+        "standard_prompt_sha256": std_prompt_sha,
+        "stock_baseline_score": STOCK_BASELINE,
         "adapter_uri": poh.STARTING_CODING_URI,
         "enable_thinking": True,
         "max_tokens": args.max_tokens,
@@ -462,9 +469,12 @@ def main() -> int:
     prereg_path = out_dir / "prereg_caveman.json"
     if prereg_path.exists():
         existing = json.loads(prereg_path.read_text(encoding="utf-8"))
-        prev_sha = str(existing.get("config_sha256") or canonical_config_sha256(existing))
-        if prev_sha != cfg_sha:
-            raise RuntimeError(f"Refusing to overwrite {prereg_path}: config_sha256 {prev_sha} != {cfg_sha}")
+        recomp_sha = canonical_config_sha256(existing)
+        prev_sha = str(existing.get("config_sha256") or "")
+        if prev_sha and prev_sha != recomp_sha:
+            raise RuntimeError(f"Stored prereg config_sha256 invalid in {prereg_path}: {prev_sha} != {recomp_sha}")
+        if recomp_sha != cfg_sha:
+            raise RuntimeError(f"Refusing to overwrite {prereg_path}: config_sha256 {recomp_sha} != {cfg_sha}")
     else:
         mh.atomic_write_json(prereg_path, prereg)
     print(f"[CAVEMAN A/B] config_sha256={cfg_sha} schedule={[(e['block_id'], e['pair_order'], e['base_seed']) for e in schedule]}", flush=True)

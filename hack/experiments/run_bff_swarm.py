@@ -394,6 +394,7 @@ def cmd_swarm(args: argparse.Namespace) -> int:
                         if (not off.eval_failed) and off.correctness_passed:
                             est_rank = float(off.raw_score)
                             is_new_best = False
+                            archive_eligible = True
                             with state_lock:
                                 if est_rank > best_official_score + 0.05:
                                     # Confirm once more against current best official on fresh official eval
@@ -410,6 +411,8 @@ def cmd_swarm(args: argparse.Namespace) -> int:
                                         off, off2, best_official_score, min_gain=0.05
                                     )
                                     rec["promotion_reason"] = promo_reason
+                                    if promo_reason in ("confirm_eval_failed", "confirm_score_missing", "confirm_missing"):
+                                        archive_eligible = False
                                     if promoted and med_sc is not None:
                                         best_official_score = med_sc
                                         best_official_header = pr.header_text
@@ -418,12 +421,15 @@ def cmd_swarm(args: argparse.Namespace) -> int:
                                         best_local_path.write_text(pr.header_text, encoding="utf-8")
                                         counters["official_wins"] += 1
                                         is_new_best = True
-                                official_history.append({"t_s": rec["t_s"], "idx": my_idx, "score": off.raw_score, "ratio": ratio, "new_best": is_new_best, "hyp": pr.hypothesis[:120]})
-                                archive.append((est_rank, pr.header_text, pr.sections, pr.header_sha256, nsha, est_rank))
-                                archive.sort(key=lambda x: x[0], reverse=True)
-                                del archive[4:]
-                                recent_notes.append(f"- #{my_idx}: OFFICIAL={off.raw_score:.3f} ratio={ratio:.3f} new_best={is_new_best} hyp={pr.hypothesis[:55]}")
-                                last_err = ""
+                                official_history.append({"t_s": rec["t_s"], "idx": my_idx, "score": off.raw_score, "ratio": ratio, "new_best": is_new_best, "archive_eligible": archive_eligible, "hyp": pr.hypothesis[:120]})
+                                if archive_eligible:
+                                    archive.append((est_rank, pr.header_text, pr.sections, pr.header_sha256, nsha, est_rank))
+                                    archive.sort(key=lambda x: x[0], reverse=True)
+                                    del archive[4:]
+                                    recent_notes.append(f"- #{my_idx}: OFFICIAL={off.raw_score:.3f} ratio={ratio:.3f} new_best={is_new_best} hyp={pr.hypothesis[:55]}")
+                                    last_err = ""
+                                else:
+                                    recent_notes.append(f"- #{my_idx}: OFFICIAL_CONFIRM_FAIL ratio={ratio:.3f} hyp={pr.hypothesis[:55]}")
                         else:
                             with state_lock:
                                 recent_notes.append(f"- #{my_idx}: official FAIL ({str(off.error)[:60]}) ratio={ratio:.3f}")
