@@ -1,3 +1,6 @@
+> **Repository consolidated:** Active development has moved to [**Mad-Deecent/wsp-workbench**](https://github.com/Mad-Deecent/wsp-workbench) (`packages/evoswarm/`).  
+> This repository is preserved for Wave 1 provenance under tag [`wave1-frozen`](https://github.com/Mad-Deecent/evoswarm/tree/wave1-frozen). See `MIGRATION.md` in `wsp-workbench` for full cutover details.
+
 # evoswarm
 
 A clean entryway to **[Legion](https://github.com/huggingface/legion)**, **[Msgboard](https://github.com/huggingface/msgboard)**, and sandboxed coding-agent swarms — with **[OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve)** as a first-class bolt-on and an optional **MCP server**.
