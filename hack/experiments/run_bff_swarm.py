@@ -63,6 +63,31 @@ def evaluate_two_pass_promotion(
     return False, mean_score, "insufficient_gain"
 
 
+def summarize_two_pass_outcome(
+    first_res: Any,
+    confirm_res: Any,
+    current_best: float,
+    min_gain: float = 0.05,
+) -> tuple[bool, float | None, str, bool, dict[str, Any] | None]:
+    """Safe confirmation serialization + promotion + archive eligibility/ranking policy.
+
+    Returns (promoted, archive_rank_score, reason, archive_eligible, confirm_dict).
+    """
+    confirm_dict: dict[str, Any] | None = None
+    if confirm_res is not None:
+        confirm_dict = {
+            "raw_score": getattr(confirm_res, "raw_score", None),
+            "correctness_passed": getattr(confirm_res, "correctness_passed", False),
+            "eval_failed": getattr(confirm_res, "eval_failed", True),
+        }
+    promoted, mean_score, reason = evaluate_two_pass_promotion(
+        first_res, confirm_res, current_best, min_gain=min_gain
+    )
+    archive_eligible = reason in ("promoted", "insufficient_gain")
+    rank_score = mean_score if archive_eligible else None
+    return promoted, rank_score, reason, archive_eligible, confirm_dict
+
+
 def _require_bff_helpers() -> None:
     if CSandboxSession is None:
         raise RuntimeError(
@@ -402,17 +427,14 @@ def cmd_swarm(args: argparse.Namespace) -> int:
                                         files={"binaryfusefilter.h": pr.header_text, "xorfilter.h": xor_header},
                                         candidate_id=f"{args.tag}-{my_idx}-cf",
                                     )
-                                    rec["official_confirm"] = {
-                                        "raw_score": off2.raw_score,
-                                        "correctness_passed": off2.correctness_passed,
-                                        "eval_failed": off2.eval_failed,
-                                    }
-                                    promoted, med_sc, promo_reason = evaluate_two_pass_promotion(
+                                    promoted, med_sc, promo_reason, archive_eligible, confirm_dict = summarize_two_pass_outcome(
                                         off, off2, best_official_score, min_gain=0.05
                                     )
+                                    if confirm_dict is not None:
+                                        rec["official_confirm"] = confirm_dict
                                     rec["promotion_reason"] = promo_reason
-                                    if promo_reason in ("confirm_eval_failed", "confirm_score_missing", "confirm_missing"):
-                                        archive_eligible = False
+                                    if archive_eligible and med_sc is not None:
+                                        est_rank = med_sc
                                     if promoted and med_sc is not None:
                                         best_official_score = med_sc
                                         best_official_header = pr.header_text

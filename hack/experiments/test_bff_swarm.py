@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from run_bff_swarm import evaluate_two_pass_promotion
+from run_bff_swarm import evaluate_two_pass_promotion, summarize_two_pass_outcome
 
 
 def test_failed_confirmation_blocks_promotion() -> None:
@@ -41,3 +41,33 @@ def test_two_pass_promotion_succeeds_only_when_both_pass() -> None:
     assert promoted_low is False
     assert score_low == 44.2
     assert reason_low == "insufficient_gain"
+
+
+def test_summarize_two_pass_outcome_missing_and_ranking() -> None:
+    first_ok = SimpleNamespace(eval_failed=False, correctness_passed=True, raw_score=44.6)
+
+    # Missing confirmation never crashes and excludes candidate from archive.
+    promoted, rank, reason, eligible, cdict = summarize_two_pass_outcome(first_ok, None, current_best=40.5)
+    assert promoted is False
+    assert rank is None
+    assert reason == "confirm_missing"
+    assert eligible is False
+    assert cdict is None
+
+    # Failed confirmation excludes candidate from archive.
+    confirm_fail = SimpleNamespace(eval_failed=True, correctness_passed=False, raw_score=0.0)
+    promoted_f, rank_f, reason_f, eligible_f, cdict_f = summarize_two_pass_outcome(first_ok, confirm_fail, current_best=40.5)
+    assert promoted_f is False
+    assert rank_f is None
+    assert reason_f == "confirm_eval_failed"
+    assert eligible_f is False
+    assert cdict_f == {"raw_score": 0.0, "correctness_passed": False, "eval_failed": True}
+
+    # Insufficient gain keeps candidate eligible but ranks strictly by two-pass mean (44.1), NOT first score (44.6).
+    confirm_ok = SimpleNamespace(eval_failed=False, correctness_passed=True, raw_score=43.6)
+    promoted_l, rank_l, reason_l, eligible_l, cdict_l = summarize_two_pass_outcome(first_ok, confirm_ok, current_best=44.08)
+    assert promoted_l is False
+    assert eligible_l is True
+    assert reason_l == "insufficient_gain"
+    assert abs((rank_l or 0.0) - 44.1) < 1e-9
+    assert cdict_l is not None and cdict_l["raw_score"] == 43.6
