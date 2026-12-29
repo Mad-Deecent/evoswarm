@@ -62,3 +62,13 @@ def test_exact_paired_sign_flip_p() -> None:
     assert res["extreme_count"] == 2
     assert res["exact_p"] == 0.25
     assert res["conservative_p_plus1"] == round(3 / 9, 6)
+
+
+def test_config_sha256_and_worker_independent_seed() -> None:
+    c1 = {"block_wall_s": 1800, "max_tokens": 8192, "frozen_at": "a"}
+    c2 = {"block_wall_s": 1800, "max_tokens": 8192, "frozen_at": "b"}
+    c3 = {"block_wall_s": 900, "max_tokens": 8192, "frozen_at": "b"}
+    assert cab.canonical_config_sha256(c1) == cab.canonical_config_sha256(c2)
+    assert cab.canonical_config_sha256(c1) != cab.canonical_config_sha256(c3)
+    assert cab.compute_attempt_seed(311000, 4) == cab.compute_attempt_seed(311000, 4)
+    assert cab.compute_attempt_seed(311000, 4) != cab.compute_attempt_seed(311000, 5)

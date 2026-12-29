@@ -14,6 +14,7 @@ Single manipulated variable:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import os
@@ -55,6 +56,26 @@ Call `submit_python_program` with a brief hypothesis and the COMPLETE self-conta
 STOCK_BASELINE = 0.37182703
 PAIR_BASE_SEEDS: tuple[int, ...] = (311000, 322000, 333000)
 ORDER_SEED = 202612305
+VOLATILE_PREREG_KEYS = {"frozen_at", "config_sha256", "git_sha"}
+
+
+def canonical_config_sha256(cfg: dict[str, Any]) -> str:
+    filtered = {k: v for k, v in cfg.items() if k not in VOLATILE_PREREG_KEYS}
+    blob = json.dumps(filtered, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def compute_attempt_seed(base_seed: int, attempt_idx: int) -> tuple[int, int]:
+    """Worker-independent deterministic RNG seeds derived strictly from (base_seed, attempt_idx)."""
+    return (base_seed * 10000 + attempt_idx * 17, base_seed + attempt_idx * 31)
+
+
+def _require_external_helpers() -> None:
+    if mh is None or poh is None:
+        raise RuntimeError(
+            "run_caveman_ab.py requires external helper modules (m3_harness, py_opt_harness). "
+            "Set WSP_EXPERIMENTS_DIR to the directory containing them (e.g., wsp-evolve/hack/experiments)."
+        )
 
 CAVEMAN_SUFFIX = (
     '\n\nTHINKING STYLE (MANDATORY): Keep internal reasoning ultra-terse ("caveman style"): '
@@ -194,7 +215,9 @@ def _run_block(
     vllm_models_url: str,
     out_dir: Path,
     atespace: str,
+    config_sha256: str = "",
 ) -> dict[str, Any]:
+    _require_external_helpers()
     block_id = str(entry["block_id"])
     arm = str(entry["arm"])
     base_seed = int(entry["base_seed"])
@@ -204,8 +227,15 @@ def _run_block(
     best_path = out_dir / f"block_{block_id}_best.py"
     sum_path = out_dir / f"block_{block_id}_summary.json"
     if sum_path.exists():
-        print(f"[CAVEMAN {block_id}] Already completed — skipping (resume safe).", flush=True)
-        return json.loads(sum_path.read_text(encoding="utf-8"))
+        existing = json.loads(sum_path.read_text(encoding="utf-8"))
+        prev_sha = str(existing.get("config_sha256") or "")
+        if config_sha256 and prev_sha != config_sha256:
+            raise RuntimeError(
+                f"Refusing to resume {block_id}: config_sha256 mismatch "
+                f"(summary={prev_sha!r}, expected={config_sha256!r})"
+            )
+        print(f"[CAVEMAN {block_id}] Already completed (hash verified) — skipping.", flush=True)
+        return existing
 
     print(
         f"\n=== CAVEMAN BLOCK {block_id} | arm={arm} | pair={entry['pair_idx']} "
@@ -237,7 +267,8 @@ def _run_block(
             with lock:
                 attempt_counter += 1
                 my_idx = attempt_counter
-                pick_rng = random.Random(base_seed * 10000 + my_idx * 17 + wid)
+                pick_seed, llm_seed = compute_attempt_seed(base_seed, my_idx)
+                pick_rng = random.Random(pick_seed)
                 cur_score, cur_code = poh.select_archive_parent(top_archive, pick_rng, best_prob=0.70)
                 cur_err = last_error
                 cur_ledger = list(ledger_lines)
@@ -258,7 +289,7 @@ def _run_block(
                 max_tokens=max_tokens,
                 tools=[poh.SUBMIT_PY_TOOL],
                 temperature=temperature,
-                seed=base_seed + my_idx * 31 + wid,
+                seed=llm_seed,
                 enable_thinking=True,
                 timeout_s=240.0,
             )
@@ -366,6 +397,7 @@ def _run_block(
     stats = summarize_block_events(events, parent_score=parent_score, wall_budget_s=wall_budget_s)
     summary = {
         **entry,
+        "config_sha256": config_sha256,
         "parent_score": parent_score,
         "wall_budget_s": wall_budget_s,
         "elapsed_s": round(budget.elapsed_s, 3),
@@ -402,6 +434,7 @@ def main() -> int:
     p.add_argument("--order-seed", type=int, default=ORDER_SEED)
     args = p.parse_args()
 
+    _require_external_helpers()
     os.environ.setdefault("SUBSTRATE_KUBE_CONTEXT", "")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -424,8 +457,17 @@ def main() -> int:
         "caveman_suffix": CAVEMAN_SUFFIX,
         "schedule": schedule,
     }
-    mh.atomic_write_json(out_dir / "prereg_caveman.json", prereg)
-    print(f"[CAVEMAN A/B] schedule={[(e['block_id'], e['pair_order'], e['base_seed']) for e in schedule]}", flush=True)
+    cfg_sha = canonical_config_sha256(prereg)
+    prereg["config_sha256"] = cfg_sha
+    prereg_path = out_dir / "prereg_caveman.json"
+    if prereg_path.exists():
+        existing = json.loads(prereg_path.read_text(encoding="utf-8"))
+        prev_sha = str(existing.get("config_sha256") or canonical_config_sha256(existing))
+        if prev_sha != cfg_sha:
+            raise RuntimeError(f"Refusing to overwrite {prereg_path}: config_sha256 {prev_sha} != {cfg_sha}")
+    else:
+        mh.atomic_write_json(prereg_path, prereg)
+    print(f"[CAVEMAN A/B] config_sha256={cfg_sha} schedule={[(e['block_id'], e['pair_order'], e['base_seed']) for e in schedule]}", flush=True)
 
     summaries = []
     for entry in schedule:
@@ -443,6 +485,7 @@ def main() -> int:
             vllm_models_url=args.vllm_models_url,
             out_dir=out_dir,
             atespace=args.atespace,
+            config_sha256=cfg_sha,
         )
         summaries.append(s)
 

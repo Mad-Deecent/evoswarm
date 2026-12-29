@@ -38,21 +38,63 @@ for _p in (str(HERE), str(REPO_SRC), *([HELPER_DIR] if HELPER_DIR else [])):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from m3_harness import (
-    append_jsonl,
-    atomic_write_json,
-    call_openai_chat,
-    extract_tool_args,
-    parse_local_profile,
-)
-from sandbox_client import CSandboxSession
-from section_patcher import (
-    SUBMIT_PATCH_TOOL,
-    apply_partial_patch,
-    load_parent_header,
-    normalized_code_sha256,
-    sha256_text,
-)
+def evaluate_two_pass_promotion(
+    first_res: Any,
+    confirm_res: Any,
+    current_best: float,
+    min_gain: float = 0.05,
+) -> tuple[bool, float | None, str]:
+    """Require BOTH initial and confirmation official grades to pass before promoting."""
+    if getattr(first_res, "eval_failed", True) or not getattr(first_res, "correctness_passed", False):
+        return False, None, "first_eval_failed"
+    s1 = getattr(first_res, "raw_score", None)
+    if s1 is None:
+        return False, None, "first_score_missing"
+    if confirm_res is None:
+        return False, None, "confirm_missing"
+    if getattr(confirm_res, "eval_failed", True) or not getattr(confirm_res, "correctness_passed", False):
+        return False, None, "confirm_eval_failed"
+    s2 = getattr(confirm_res, "raw_score", None)
+    if s2 is None:
+        return False, None, "confirm_score_missing"
+    mean_score = 0.5 * (float(s1) + float(s2))
+    if mean_score > current_best + min_gain:
+        return True, mean_score, "promoted"
+    return False, mean_score, "insufficient_gain"
+
+
+def _require_bff_helpers() -> None:
+    if CSandboxSession is None:
+        raise RuntimeError(
+            "run_bff_swarm.py requires external helper modules (m3_harness, sandbox_client, section_patcher) "
+            "plus micro_test.c / micro_profile.c. Set EVOSWARM_BFF_HELPER_DIR to the directory containing them."
+        )
+    for req in ("micro_test.c", "micro_profile.c"):
+        if not (PROBES_DIR / req).is_file():
+            raise RuntimeError(f"Missing required C probe {PROBES_DIR / req}; set EVOSWARM_BFF_HELPER_DIR.")
+    if not (BFF_REPO / "include" / "xorfilter.h").is_file():
+        raise RuntimeError(f"Missing {BFF_REPO / 'include' / 'xorfilter.h'}; set EVOSWARM_BFF_REPO.")
+
+
+try:
+    from m3_harness import (
+        append_jsonl,
+        atomic_write_json,
+        call_openai_chat,
+        extract_tool_args,
+        parse_local_profile,
+    )
+    from sandbox_client import CSandboxSession
+    from section_patcher import (
+        SUBMIT_PATCH_TOOL,
+        apply_partial_patch,
+        load_parent_header,
+        normalized_code_sha256,
+        sha256_text,
+    )
+except ImportError:
+    append_jsonl = atomic_write_json = call_openai_chat = extract_tool_args = parse_local_profile = None  # type: ignore[assignment]
+    CSandboxSession = SUBMIT_PATCH_TOOL = apply_partial_patch = load_parent_header = normalized_code_sha256 = sha256_text = None  # type: ignore[assignment]
 
 BFF_SYSTEM_PROMPT = """You are a principal C99 systems performance engineer optimizing Graf & Lemire's static 3-wise Binary Fuse Filter (`binary_fuse8_populate` and `binary_fuse16_populate`).
 
@@ -364,8 +406,11 @@ def cmd_swarm(args: argparse.Namespace) -> int:
                                         "correctness_passed": off2.correctness_passed,
                                         "eval_failed": off2.eval_failed,
                                     }
-                                    med_sc = 0.5 * (est_rank + float(off2.raw_score)) if (off2.correctness_passed and not off2.eval_failed) else est_rank
-                                    if med_sc > best_official_score + 0.05:
+                                    promoted, med_sc, promo_reason = evaluate_two_pass_promotion(
+                                        off, off2, best_official_score, min_gain=0.05
+                                    )
+                                    rec["promotion_reason"] = promo_reason
+                                    if promoted and med_sc is not None:
                                         best_official_score = med_sc
                                         best_official_header = pr.header_text
                                         best_official_sha = pr.header_sha256
@@ -454,6 +499,7 @@ def build_cli() -> argparse.ArgumentParser:
 
 if __name__ == "__main__":
     ns = build_cli().parse_args()
+    _require_bff_helpers()
     if ns.cmd == "calibrate":
         raise SystemExit(cmd_calibrate(ns))
     if ns.cmd == "swarm":
